@@ -210,7 +210,7 @@ layout_gmem(struct gmem_key *key, uint32_t nbins_x, uint32_t nbins_y,
    return total <= screen->gmemsize_bytes;
 }
 
-static void
+static bool
 calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
 {
    struct fd_screen *screen = gmem->screen;
@@ -218,6 +218,9 @@ calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
    uint32_t max_width = screen->info->tile_max_w;
    uint32_t max_height = screen->info->tile_max_h;
    uint32_t align_w = MAX2(key->tile_align_w, screen->info->tile_align_w);
+   uint32_t max_nbins_x = MAX2(1, DIV_ROUND_UP(key->width, align_w));
+   uint32_t max_nbins_y =
+      MAX2(1, DIV_ROUND_UP(key->height, screen->info->tile_align_h));
 
    if (FD_DBG(MSGS)) {
       debug_printf("binning input: cbuf cpp:");
@@ -244,7 +247,11 @@ calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
     * constraints:
     */
    while (!layout_gmem(key, nbins_x, nbins_y, gmem)) {
-      if (nbins_y > nbins_x) {
+      if (nbins_x >= max_nbins_x && nbins_y >= max_nbins_y)
+         return false;
+
+      if ((nbins_y > nbins_x || nbins_y >= max_nbins_y) &&
+          nbins_x < max_nbins_x) {
          nbins_x++;
       } else {
          nbins_y++;
@@ -254,17 +261,19 @@ calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
    /* Lets see if we can tweak the layout a bit and come up with
     * something better:
     */
-   if ((((nbins_x - 1) * (nbins_y + 1)) < (nbins_x * nbins_y)) &&
+   if (nbins_x > 1 && nbins_y < max_nbins_y &&
+       (((nbins_x - 1) * (nbins_y + 1)) < (nbins_x * nbins_y)) &&
        layout_gmem(key, nbins_x - 1, nbins_y + 1, gmem)) {
       nbins_x--;
       nbins_y++;
-   } else if ((((nbins_x + 1) * (nbins_y - 1)) < (nbins_x * nbins_y)) &&
+   } else if (nbins_y > 1 && nbins_x < max_nbins_x &&
+              (((nbins_x + 1) * (nbins_y - 1)) < (nbins_x * nbins_y)) &&
               layout_gmem(key, nbins_x + 1, nbins_y - 1, gmem)) {
       nbins_x++;
       nbins_y--;
    }
 
-   layout_gmem(key, nbins_x, nbins_y, gmem);
+   return layout_gmem(key, nbins_x, nbins_y, gmem);
 }
 
 static struct fd_gmem_stateobj *
@@ -282,7 +291,10 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
    uint32_t tpp_x, tpp_y;
    int tile_n[npipes];
 
-   calc_nbins(key, gmem);
+   if (!calc_nbins(key, gmem)) {
+      ralloc_free(gmem);
+      return NULL;
+   }
 
    DBG("using %d bins of size %dx%d", gmem->nbins_x * gmem->nbins_y,
        gmem->bin_w, gmem->bin_h);
@@ -495,9 +507,11 @@ gmem_key_init(struct fd_batch *batch, bool assume_zs, bool no_scis_opt)
 
    if (has_zs || assume_zs) {
       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
-      key->zsbuf_cpp[0] = rsc->layout.cpp * pfb->samples;
+      /* layout.cpp already includes resource nr_samples; multiply format bpp */
+      key->zsbuf_cpp[0] = util_format_get_blocksize(rsc->b.b.format) * pfb->samples;
       if (rsc->stencil)
-         key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;
+         key->zsbuf_cpp[1] =
+            util_format_get_blocksize(rsc->stencil->b.b.format) * pfb->samples;
 
       /* If we clear z or s but not both, and we are using z24s8 (ie.
        * !separate_stencil) then we need to restore the other, even if
@@ -581,6 +595,9 @@ gmem_key_init(struct fd_batch *batch, bool assume_zs, bool no_scis_opt)
       key->gmem_page_align = 8;
    } else if (is_a6xx(screen)) {
       key->gmem_page_align = screen->info->num_ccu;
+   } else if (is_a5xx(screen)) {
+      /* Match active SP/CCU count; a506 has 1 core & 136 KiB GMEM */
+      key->gmem_page_align = screen->info->num_sp_cores;
    } else {
       // TODO re-check this across gens.. maybe it should only
       // be a single page in some cases:
@@ -621,8 +638,14 @@ lookup_gmem_state(struct fd_batch *batch, bool assume_zs, bool no_scis_opt)
       fd_gmem_reference(&last, NULL);
    }
 
-   entry = _mesa_hash_table_insert_pre_hashed(cache->ht, hash, key,
-                                              gmem_stateobj_init(screen, key));
+   struct fd_gmem_stateobj *new_gmem = gmem_stateobj_init(screen, key);
+   if (!new_gmem) {
+      ralloc_free(key);
+      fd_screen_unlock(screen);
+      return NULL;
+   }
+
+   entry = _mesa_hash_table_insert_pre_hashed(cache->ht, hash, key, new_gmem);
 
 found:
    fd_gmem_reference(&gmem, entry->data);
@@ -804,6 +827,13 @@ fd_gmem_render_tiles(struct fd_batch *batch)
 
    ctx->stats.batch_total++;
 
+   struct fd_gmem_stateobj *gmem = NULL;
+   if (!batch->nondraw && !sysmem) {
+      gmem = lookup_gmem_state(batch, false, false);
+      if (!gmem)
+         sysmem = true;
+   }
+
    if (batch->nondraw) {
       DBG("%p: rendering non-draw", batch);
       if (!fd_ringbuffer_empty(batch->draw)) {
@@ -824,7 +854,6 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       trace_end_render_pass(&batch->trace, batch->gmem);
       ctx->stats.batch_sysmem++;
    } else {
-      struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, false, false);
       batch->gmem_state = gmem;
       trace_render_gmem(&batch->trace, batch->gmem, gmem->nbins_x, gmem->nbins_y,
                         gmem->bin_w, gmem->bin_h);
@@ -860,6 +889,8 @@ fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch)
    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
    struct fd_screen *screen = batch->ctx->screen;
    struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, !!pfb->zsbuf.texture, true);
+   if (!gmem)
+      return 1;
    unsigned nbins = gmem->maxpw * gmem->maxph;
 
    fd_screen_lock(screen);

@@ -172,7 +172,7 @@ emit_zs(struct fd_ringbuffer *ring, struct pipe_surface *zsbuf,
 
       if (rsc->stencil) {
          if (gmem) {
-            stride = 1 * gmem->bin_w;
+            stride = rsc->stencil->layout.cpp * gmem->bin_w;
             size = stride * gmem->bin_h;
          } else {
             stride = fd_resource_pitch(rsc->stencil, zsbuf->level);
