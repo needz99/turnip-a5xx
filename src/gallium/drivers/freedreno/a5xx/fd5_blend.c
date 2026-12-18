@@ -97,12 +97,17 @@ fd5_blend_state_create(struct pipe_context *pctx,
 //         so->rb_mrt[i].control |=
 //               A5XX_RB_MRT_CONTROL_READ_DEST_ENABLE;
          mrt_blend |= (1 << i);
+         so->lrz_write = false;
       }
 
 //      if (cso->dither)
 //         so->rb_mrt[i].buf_info |=
 //               A5XX_RB_MRT_BUF_INFO_DITHER_MODE(DITHER_ALWAYS);
    }
+
+   so->reads_dest = reads_dest || mrt_blend != 0;
+   if (cso->alpha_to_coverage)
+      so->lrz_write = false;
 
    so->use_dual_src_blend =
       cso->rt[0].blend_enable && util_blend_state_is_dual(cso, 0);

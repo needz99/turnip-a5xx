@@ -388,6 +388,11 @@ fd_blitter_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *p
 {
    struct fd_context *ctx = fd_context(pctx);
 
+   if ((buffers & PIPE_CLEAR_DEPTH) && ps->texture) {
+      fd_resource(ps->texture)->lrz_valid = false;
+      fd_context_dirty(ctx, FD_DIRTY_ZSA);
+   }
+
    fd_blitter_pipe_begin(ctx, render_condition_enabled);
    util_blitter_clear_depth_stencil(ctx->blitter, ps, buffers, depth,
                                     stencil, x, y, w, h);
@@ -429,6 +434,11 @@ fd_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
 
    if (info.render_condition_enable && !fd_render_condition_check(pctx))
       return true;
+
+   if ((info.mask & PIPE_MASK_Z) && info.dst.resource) {
+      fd_resource(info.dst.resource)->lrz_valid = false;
+      fd_context_dirty(ctx, FD_DIRTY_ZSA);
+   }
 
    if (ctx->blit && ctx->blit(ctx, &info))
       return true;
@@ -492,6 +502,11 @@ fd_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                         unsigned src_level, const struct pipe_box *src_box)
 {
    struct fd_context *ctx = fd_context(pctx);
+
+   if (dst) {
+      fd_resource(dst)->lrz_valid = false;
+      fd_context_dirty(ctx, FD_DIRTY_ZSA);
+   }
 
    /* The blitter path handles compressed formats only if src and dst format
     * match, in other cases just fall back to sw:

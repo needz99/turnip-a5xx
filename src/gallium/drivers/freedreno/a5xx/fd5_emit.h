@@ -42,6 +42,7 @@ struct fd5_emit {
     * don't know if real draw disqualifies lrz write.  So just
     * figure that out up-front and stash it in the emit.
     */
+   bool no_lrz;
    bool no_lrz_write;
 
    /* cached to avoid repeated lookups of same variants: */

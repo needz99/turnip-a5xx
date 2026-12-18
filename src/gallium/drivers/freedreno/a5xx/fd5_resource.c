@@ -26,7 +26,7 @@ fd5_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
    bool ubwc = false;
    unsigned tile_mode = 0;
 
-   if (FD_DBG(LRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
+   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
       setup_lrz(rsc);
 
    if (type >= FD_LAYOUT_TILED)

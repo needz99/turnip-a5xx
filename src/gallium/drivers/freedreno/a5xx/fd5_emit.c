@@ -547,7 +547,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RING(ring, zsa->rb_stencil_control);
    }
 
-   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_BLEND | FD_DIRTY_PROG)) {
+   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_BLEND | FD_DIRTY_PROG | FD_DIRTY_FRAMEBUFFER)) {
       struct fd5_blend_stateobj *blend = fd5_blend_stateobj(ctx->blend);
       struct fd5_zsa_stateobj *zsa = fd5_zsa_stateobj(ctx->zsa);
 
@@ -555,10 +555,36 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
          struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
          uint32_t gras_lrz_cntl = zsa->gras_lrz_cntl;
 
-         if (emit->no_lrz_write || !rsc->lrz || !rsc->lrz_valid)
+         if (pfb->zsbuf.level > 0 || pfb->zsbuf.first_layer > 0 ||
+             pfb->zsbuf.last_layer > 0)
             gras_lrz_cntl = 0;
-         else if (emit->binning_pass && blend->lrz_write && zsa->lrz_write)
-            gras_lrz_cntl |= A5XX_GRAS_LRZ_CNTL_LRZ_WRITE;
+
+         if (emit->no_lrz && zsa->base.depth_enabled && zsa->base.depth_writemask)
+            rsc->lrz_valid = false;
+
+         if (blend->reads_dest && zsa->base.depth_enabled &&
+             zsa->base.depth_writemask && ctx->screen->driconf.conservative_lrz)
+            rsc->lrz_valid = false;
+
+         if (zsa->base.depth_enabled &&
+             rsc->lrz_direction != FD_LRZ_UNKNOWN &&
+             zsa->lrz_direction != FD_LRZ_UNKNOWN &&
+             rsc->lrz_direction != zsa->lrz_direction)
+            rsc->lrz_valid = false;
+
+         if (zsa->invalidate_lrz || emit->no_lrz || !rsc->lrz || !rsc->lrz_valid) {
+            if (zsa->invalidate_lrz)
+               rsc->lrz_valid = false;
+            gras_lrz_cntl = 0;
+         } else if (gras_lrz_cntl != 0) {
+            if (emit->binning_pass && !emit->no_lrz_write &&
+                blend->lrz_write && zsa->lrz_write)
+               gras_lrz_cntl |= A5XX_GRAS_LRZ_CNTL_LRZ_WRITE;
+
+            if (zsa->base.depth_enabled && zsa->base.depth_writemask &&
+                zsa->lrz_direction != FD_LRZ_UNKNOWN)
+               rsc->lrz_direction = zsa->lrz_direction;
+         }
 
          OUT_PKT4(ring, REG_A5XX_GRAS_LRZ_CNTL, 1);
          OUT_RING(ring, gras_lrz_cntl);
@@ -808,7 +834,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       fd5_program_emit(ctx, ring, emit);
    }
 
-   if (dirty & FD_DIRTY_BLEND) {
+   if ((dirty & FD_DIRTY_BLEND) && !emit->binning_pass) {
       struct fd5_blend_stateobj *blend = fd5_blend_stateobj(ctx->blend);
       uint32_t i;
 
@@ -838,7 +864,8 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RING(ring, blend->sp_blend_cntl);
    }
 
-   if (dirty & (FD_DIRTY_BLEND | FD_DIRTY_SAMPLE_MASK)) {
+   if (((dirty & FD_DIRTY_BLEND) && !emit->binning_pass) ||
+       (dirty & FD_DIRTY_SAMPLE_MASK)) {
       struct fd5_blend_stateobj *blend = fd5_blend_stateobj(ctx->blend);
 
       OUT_PKT4(ring, REG_A5XX_RB_BLEND_CNTL, 1);

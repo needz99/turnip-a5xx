@@ -106,16 +106,17 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
    /* figure out whether we need to disable LRZ write for binning
     * pass using draw pass's fp:
     */
-   emit.no_lrz_write = fp->writes_pos || fp->no_earlyz || fp->has_kill;
+   emit.no_lrz = fp->writes_pos || fp->no_earlyz;
+   emit.no_lrz_write = emit.no_lrz || fp->has_kill;
 
    emit.binning_pass = false;
    emit.dirty = dirty;
 
    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
 
-   /* and now binning pass: */
+   /* and now binning pass (keep FD_DIRTY_BLEND so GRAS_LRZ_CNTL stays synced): */
    emit.binning_pass = true;
-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+   emit.dirty = dirty;
    emit.vs = NULL; /* we changed key so need to refetch vp */
    emit.fs = NULL;
    draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
@@ -317,8 +318,15 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
       if (pfb->zsbuf.texture && (buffers & FD_BUFFER_DEPTH)) {
          struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
          if (zsbuf->lrz) {
-            zsbuf->lrz_valid = true;
-            fd5_clear_lrz(ctx->batch, zsbuf, depth);
+            if (ctx->batch->num_draws == 0 && pfb->zsbuf.level == 0 &&
+                pfb->zsbuf.first_layer == 0 && pfb->zsbuf.last_layer == 0) {
+               zsbuf->lrz_valid = true;
+               zsbuf->lrz_direction = FD_LRZ_UNKNOWN;
+               fd5_clear_lrz(ctx->batch, zsbuf, depth);
+            } else {
+               zsbuf->lrz_valid = false;
+               fd_context_dirty(ctx, FD_DIRTY_ZSA);
+            }
          }
       }
    }

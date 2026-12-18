@@ -14,6 +14,28 @@
 #include "fd5_format.h"
 #include "fd5_zsa.h"
 
+static void
+update_lrz_stencil(struct fd5_zsa_stateobj *so, enum pipe_compare_func func,
+                   bool stencil_write)
+{
+   switch (func) {
+   case PIPE_FUNC_ALWAYS:
+      if (stencil_write) {
+         so->gras_lrz_cntl = 0;
+         so->lrz_write = false;
+      }
+      break;
+   case PIPE_FUNC_NEVER:
+      so->lrz_write = false;
+      break;
+   default:
+      so->lrz_write = false;
+      if (stencil_write)
+         so->gras_lrz_cntl = 0;
+      break;
+   }
+}
+
 void *
 fd5_zsa_state_create(struct pipe_context *pctx,
                      const struct pipe_depth_stencil_alpha_state *cso)
@@ -25,27 +47,58 @@ fd5_zsa_state_create(struct pipe_context *pctx,
       return NULL;
 
    so->base = *cso;
+   so->lrz_direction = FD_LRZ_UNKNOWN;
 
-   switch (cso->depth_func) {
-   case PIPE_FUNC_LESS:
-   case PIPE_FUNC_LEQUAL:
-      so->gras_lrz_cntl = A5XX_GRAS_LRZ_CNTL_ENABLE;
-      break;
+   if (cso->depth_enabled) {
+      if (cso->depth_writemask)
+         so->lrz_write = true;
 
-   case PIPE_FUNC_GREATER:
-   case PIPE_FUNC_GEQUAL:
-      so->gras_lrz_cntl =
-         A5XX_GRAS_LRZ_CNTL_ENABLE | A5XX_GRAS_LRZ_CNTL_GREATER;
-      break;
+      switch (cso->depth_func) {
+      case PIPE_FUNC_LESS:
+      case PIPE_FUNC_LEQUAL:
+         so->gras_lrz_cntl = A5XX_GRAS_LRZ_CNTL_ENABLE;
+         so->lrz_direction = FD_LRZ_LESS;
+         break;
 
-   default:
-      /* LRZ not enabled */
-      so->gras_lrz_cntl = 0;
-      break;
+      case PIPE_FUNC_GREATER:
+      case PIPE_FUNC_GEQUAL:
+         so->gras_lrz_cntl =
+            A5XX_GRAS_LRZ_CNTL_ENABLE | A5XX_GRAS_LRZ_CNTL_GREATER;
+         so->lrz_direction = FD_LRZ_GREATER;
+         break;
+
+      case PIPE_FUNC_NEVER:
+         so->gras_lrz_cntl = A5XX_GRAS_LRZ_CNTL_ENABLE;
+         so->lrz_write = false;
+         so->lrz_direction = FD_LRZ_LESS;
+         break;
+
+      case PIPE_FUNC_ALWAYS:
+      case PIPE_FUNC_NOTEQUAL:
+         so->gras_lrz_cntl = 0;
+         so->lrz_write = false;
+         if (cso->depth_writemask)
+            so->invalidate_lrz = true;
+         break;
+
+      case PIPE_FUNC_EQUAL:
+      default:
+         so->gras_lrz_cntl = 0;
+         so->lrz_write = false;
+         break;
+      }
    }
 
-   if (!(cso->stencil->enabled || cso->alpha_enabled || !cso->depth_writemask))
-      so->lrz_write = true;
+   if (cso->stencil[0].enabled) {
+      update_lrz_stencil(so, cso->stencil[0].func,
+                         util_writes_stencil(&cso->stencil[0]));
+      if (cso->stencil[1].enabled)
+         update_lrz_stencil(so, cso->stencil[1].func,
+                            util_writes_stencil(&cso->stencil[1]));
+   }
+
+   if (cso->alpha_enabled && cso->alpha_func != PIPE_FUNC_ALWAYS)
+      so->lrz_write = false;
 
    so->rb_depth_cntl |=
       A5XX_RB_DEPTH_CNTL_ZFUNC(cso->depth_func); /* maps 1:1 */

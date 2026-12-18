@@ -12,6 +12,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 
+#include "freedreno_resource.h"
 #include "freedreno_util.h"
 
 struct fd5_zsa_stateobj {
@@ -23,7 +24,9 @@ struct fd5_zsa_stateobj {
    uint32_t rb_stencilrefmask;
    uint32_t rb_stencilrefmask_bf;
    uint32_t gras_lrz_cntl;
+   enum fd_lrz_direction lrz_direction;
    bool lrz_write;
+   bool invalidate_lrz;
 };
 
 static inline struct fd5_zsa_stateobj *

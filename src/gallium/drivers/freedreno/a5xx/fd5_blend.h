@@ -25,6 +25,7 @@ struct fd5_blend_stateobj {
    uint32_t rb_blend_cntl;
    uint32_t sp_blend_cntl;
    bool use_dual_src_blend;
+   bool reads_dest;
    bool lrz_write;
 };
 

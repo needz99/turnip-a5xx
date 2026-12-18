@@ -507,6 +507,8 @@ fd5_blitter_blit(struct fd_context *ctx,
       }
    }
 
+   dst->lrz_valid = false;
+
    fd_batch_needs_flush(batch);
 
    fd_batch_flush(batch);

@@ -1022,6 +1022,11 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
 
    usage = improve_transfer_map_usage(ctx, rsc, usage, box);
 
+   if (usage & PIPE_MAP_WRITE) {
+      rsc->lrz_valid = false;
+      fd_context_dirty(ctx, FD_DIRTY_ZSA);
+   }
+
    pipe_resource_reference(&ptrans->resource, prsc);
    ptrans->level = level;
    ptrans->usage = usage;
@@ -1678,6 +1683,7 @@ fd_invalidate_resource(struct pipe_context *pctx,
       }
    }
 
+   rsc->lrz_valid = false;
    rsc->valid = false;
 }
 

@@ -559,6 +559,10 @@ fd_clear(struct pipe_context *pctx, unsigned buffers,
    assert(!batch->flushed);
 
    if (fallback) {
+      if ((buffers & FD_BUFFER_DEPTH) && pfb->zsbuf.texture) {
+         fd_resource(pfb->zsbuf.texture)->lrz_valid = false;
+         fd_context_dirty(ctx, FD_DIRTY_ZSA);
+      }
       fd_blitter_clear(pctx, buffers, color, depth, stencil);
    }
 
