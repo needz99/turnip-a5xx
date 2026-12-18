@@ -1333,7 +1333,10 @@ get_best_layout(struct fd_screen *screen,
    if (tmpl->bind & PIPE_BIND_CONST_BW)
       ubwc_ok = false;
 
-   if (ubwc_ok && !can_implicit &&
+   /* When explicit modifiers are provided, honor them strictly instead of
+    * letting a co-listed DRM_FORMAT_MOD_INVALID override them.
+    */
+   if (ubwc_ok && (can_explicit || !can_implicit) &&
        !drm_find_modifier(DRM_FORMAT_MOD_QCOM_COMPRESSED, modifiers, count)) {
       perf_debug("%" PRSC_FMT
                  ": not using UBWC: not in acceptable modifier set",
@@ -1344,8 +1347,14 @@ get_best_layout(struct fd_screen *screen,
    if (ubwc_ok)
       return FD_LAYOUT_UBWC;
 
-   if (can_implicit ||
-       drm_find_modifier(DRM_FORMAT_MOD_QCOM_TILED3, modifiers, count))
+   bool tiled_dmabuf_ok =
+      screen->is_format_supported &&
+      screen->is_format_supported(&screen->base, tmpl->format,
+                                  DRM_FORMAT_MOD_QCOM_TILED3);
+
+   if ((!can_explicit && can_implicit) ||
+       (tiled_dmabuf_ok &&
+        drm_find_modifier(DRM_FORMAT_MOD_QCOM_TILED3, modifiers, count)))
       return FD_LAYOUT_TILED;
 
    if (!drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count)) {
