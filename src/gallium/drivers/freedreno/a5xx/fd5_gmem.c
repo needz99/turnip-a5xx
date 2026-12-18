@@ -54,7 +54,7 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
          rsc = fd_resource(psurf->texture);
 
          format = fd5_pipe2color(pformat);
-         swap = fd5_pipe2swap(pformat);
+         swap = rsc->layout.tile_mode ? WZYX : fd5_pipe2swap(pformat);
          srgb = util_format_is_srgb(pformat);
          sint = util_format_is_pure_sint(pformat);
          uint = util_format_is_pure_uint(pformat);

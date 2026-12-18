@@ -15,6 +15,7 @@
 #include "fd5_draw.h"
 #include "fd5_emit.h"
 #include "fd5_gmem.h"
+#include "fd5_image.h"
 #include "fd5_program.h"
 #include "fd5_query.h"
 #include "fd5_rasterizer.h"
@@ -92,6 +93,7 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
    fd_context_setup_common_vbos(&fd5_ctx->base);
 
    fd5_query_context_init(pctx);
+   fd5_image_init(pctx);
 
    fd5_ctx->border_color_uploader =
       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);

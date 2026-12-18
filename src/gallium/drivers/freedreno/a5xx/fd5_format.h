@@ -19,7 +19,7 @@ enum a5xx_color_fmt fd5_pipe2color(enum pipe_format format);
 enum a3xx_color_swap fd5_pipe2swap(enum pipe_format format);
 enum a5xx_depth_format fd5_pipe2depth(enum pipe_format format);
 
-uint32_t fd5_tex_swiz(enum pipe_format format, unsigned swizzle_r,
+uint32_t fd5_tex_swiz(enum pipe_format format, bool tiled, unsigned swizzle_r,
                       unsigned swizzle_g, unsigned swizzle_b,
                       unsigned swizzle_a);
 

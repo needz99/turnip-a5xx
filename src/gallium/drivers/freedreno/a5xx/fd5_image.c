@@ -12,6 +12,7 @@
 #include "fd5_image.h"
 #include "fd5_texture.h"
 #include "freedreno_resource.h"
+#include "freedreno_state.h"
 
 static enum a4xx_state_block texsb[] = {
    [MESA_SHADER_COMPUTE] = SB4_CS_TEX,
@@ -27,12 +28,15 @@ struct fd5_image {
    enum pipe_format pfmt;
    enum a5xx_tex_fmt fmt;
    enum a5xx_tex_type type;
+   enum a5xx_tile_mode tile_mode;
+   bool base_tiled;
    bool srgb;
    uint32_t cpp;
    uint32_t width;
    uint32_t height;
    uint32_t depth;
    uint32_t pitch;
+   uint32_t pitchalign;
    uint32_t array_pitch;
    struct fd_bo *bo;
    uint32_t offset;
@@ -54,6 +58,7 @@ translate_image(struct fd5_image *img, struct pipe_image_view *pimg)
    img->pfmt = format;
    img->fmt = fd5_pipe2tex(format);
    img->type = fd5_tex_type(prsc->target);
+   img->base_tiled = rsc->layout.tile_mode != TILE5_LINEAR;
    img->srgb = util_format_is_srgb(format);
    img->cpp = rsc->layout.cpp;
    img->bo = rsc->bo;
@@ -64,8 +69,10 @@ translate_image(struct fd5_image *img, struct pipe_image_view *pimg)
 
    if (prsc->target == PIPE_BUFFER) {
       img->buffer = true;
+      img->tile_mode = TILE5_LINEAR;
       img->offset = pimg->u.buf.offset;
       img->pitch = 0;
+      img->pitchalign = 6;
       img->array_pitch = 0;
 
       /* size is encoded with low 15b in WIDTH and high bits in
@@ -81,8 +88,10 @@ translate_image(struct fd5_image *img, struct pipe_image_view *pimg)
       img->buffer = false;
 
       unsigned lvl = pimg->u.tex.level;
+      img->tile_mode = fd_resource_tile_mode(prsc, lvl);
       img->offset = fd_resource_offset(rsc, lvl, pimg->u.tex.first_layer);
       img->pitch = fd_resource_pitch(rsc, lvl);
+      img->pitchalign = rsc->layout.pitchalign;
 
       img->width = u_minify(prsc->width0, lvl);
       img->height = u_minify(prsc->height0, lvl);
@@ -132,13 +141,16 @@ emit_image_tex(struct fd_ringbuffer *ring, unsigned slot, struct fd5_image *img,
    OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
 
    OUT_RING(ring, A5XX_TEX_CONST_0_FMT(img->fmt) |
-                     fd5_tex_swiz(img->pfmt, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                     A5XX_TEX_CONST_0_TILE_MODE(img->tile_mode) |
+                     fd5_tex_swiz(img->pfmt, img->base_tiled,
+                                  PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
                                   PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W) |
                      COND(img->srgb, A5XX_TEX_CONST_0_SRGB));
    OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(img->width) |
                      A5XX_TEX_CONST_1_HEIGHT(img->height));
    OUT_RING(ring,
             COND(img->buffer, A5XX_TEX_CONST_2_BUFFER) |
+               COND(!img->buffer, A5XX_TEX_CONST_2_PITCHALIGN(img->pitchalign - 6)) |
                A5XX_TEX_CONST_2_TYPE(img->type) |
                A5XX_TEX_CONST_2_PITCH(img->pitch));
    OUT_RING(ring, A5XX_TEX_CONST_3_ARRAY_PITCH(img->array_pitch));
@@ -214,4 +226,34 @@ fd5_emit_images(struct fd_context *ctx, struct fd_ringbuffer *ring,
       emit_image_ssbo(ring, v->num_ssbos + index, &img,
                       shader);
    }
+}
+
+static void
+fd5_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
+                      unsigned start, unsigned count,
+                      unsigned unbind_num_trailing_slots,
+                      const struct pipe_image_view *images)
+   in_dt
+{
+   struct fd_context *ctx = fd_context(pctx);
+   struct fd_shaderimg_stateobj *so = &ctx->shaderimg[shader];
+
+   fd_set_shader_images(pctx, shader, start, count, unbind_num_trailing_slots,
+                        images);
+
+   for (unsigned i = 0; i < count; i++) {
+      struct pipe_image_view *buf = &so->si[i + start];
+      if (!buf->resource || buf->resource->target == PIPE_BUFFER)
+         continue;
+
+      struct fd_resource *rsc = fd_resource(buf->resource);
+      if (rsc->layout.tile_mode && !(buf->resource->bind & PIPE_BIND_SHARED))
+         fd_resource_uncompress(ctx, rsc, true);
+   }
+}
+
+void
+fd5_image_init(struct pipe_context *pctx)
+{
+   pctx->set_shader_images = fd5_set_shader_images;
 }

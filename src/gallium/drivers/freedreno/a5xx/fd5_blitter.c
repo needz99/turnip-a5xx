@@ -356,20 +356,17 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
    stile = fd_resource_tile_mode(info->src.resource, info->src.level);
    dtile = fd_resource_tile_mode(info->dst.resource, info->dst.level);
 
-   sswap = fd5_pipe2swap(info->src.format);
-   dswap = fd5_pipe2swap(info->dst.format);
+   /* RB/GRAS 2D ignore swap on TILE5_3 and always store canonical WZYX,
+    * while linear src/dst honor swap.
+    */
+   sswap = src->layout.tile_mode ? WZYX : fd5_pipe2swap(info->src.format);
+   dswap = dst->layout.tile_mode ? WZYX : fd5_pipe2swap(info->dst.format);
 
    spitch = fd_resource_pitch(src, info->src.level);
    dpitch = fd_resource_pitch(dst, info->dst.level);
 
-   /* if dtile, then dswap ignored by hw, and likewise if stile then sswap
-    * ignored by hw.. but in this case we have already rejected the blit
-    * if src and dst formats differ, so juse use WZYX for both src and
-    * dst swap mode (so we don't change component order)
-    */
    if (stile || dtile) {
       assert(ok_format_pair(info->src.format, info->dst.format));
-      sswap = dswap = WZYX;
    }
 
    sx1 = sbox->x;
@@ -526,6 +523,14 @@ fd5_blitter_blit(struct fd_context *ctx,
 unsigned
 fd5_tile_mode(const struct pipe_resource *tmpl)
 {
+   /* A5XX shader image stores use linear addressing; keep depth/stencil linear too. */
+   if ((tmpl->bind & PIPE_BIND_SHADER_IMAGE) ||
+       util_format_is_depth_or_stencil(tmpl->format))
+      return TILE5_LINEAR;
+
+   if (!util_is_power_of_two_nonzero(util_format_get_blocksize(tmpl->format)))
+      return TILE5_LINEAR;
+
    /* basically just has to be a format we can blit, so uploads/downloads
     * via linear staging buffer works:
     */

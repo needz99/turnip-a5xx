@@ -356,8 +356,13 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
                              : &dummy_view;
          enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
 
-         if (view->base.texture)
-            tile_mode = fd_resource(view->base.texture)->layout.tile_mode;
+         if (view->base.texture) {
+            tile_mode =
+               view->base.texture->target == PIPE_BUFFER
+                  ? TILE5_LINEAR
+                  : fd_resource_tile_mode(view->base.texture,
+                                          fd_sampler_first_level(&view->base));
+         }
 
          OUT_RING(ring,
                   view->texconst0 | A5XX_TEX_CONST_0_TILE_MODE(tile_mode));

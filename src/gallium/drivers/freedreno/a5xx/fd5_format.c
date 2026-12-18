@@ -418,8 +418,8 @@ tex_swiz(unsigned swiz)
 }
 
 uint32_t
-fd5_tex_swiz(enum pipe_format format, unsigned swizzle_r, unsigned swizzle_g,
-             unsigned swizzle_b, unsigned swizzle_a)
+fd5_tex_swiz(enum pipe_format format, bool tiled, unsigned swizzle_r,
+             unsigned swizzle_g, unsigned swizzle_b, unsigned swizzle_a)
 {
    const struct util_format_description *desc = util_format_description(format);
    unsigned char swiz[4] = {
@@ -429,7 +429,19 @@ fd5_tex_swiz(enum pipe_format format, unsigned swizzle_r, unsigned swizzle_g,
       swizzle_a,
    }, rswiz[4];
 
-   util_format_compose_swizzles(desc->swizzle, swiz, rswiz);
+   if (tiled && format != PIPE_FORMAT_X24S8_UINT &&
+       fd5_pipe2swap(format) != WZYX) {
+      /* Tiled RB resolves ignore COLOR_SWAP and always write canonical WZYX */
+      unsigned char tiled_swiz[4] = {
+         PIPE_SWIZZLE_X,
+         PIPE_SWIZZLE_Y,
+         PIPE_SWIZZLE_Z,
+         util_format_has_alpha(format) ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_1,
+      };
+      util_format_compose_swizzles(tiled_swiz, swiz, rswiz);
+   } else {
+      util_format_compose_swizzles(desc->swizzle, swiz, rswiz);
+   }
 
    return A5XX_TEX_CONST_0_SWIZ_X(tex_swiz(rswiz[0])) |
           A5XX_TEX_CONST_0_SWIZ_Y(tex_swiz(rswiz[1])) |
