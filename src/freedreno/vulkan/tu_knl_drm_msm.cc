@@ -1367,9 +1367,6 @@ tu_knl_drm_msm_load(struct tu_instance *instance,
    device->instance = instance;
    device->local_fd = fd;
 
-   device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;
-   device->has_sparse = device->has_vm_bind;
-
    uint64_t val;
 
    if (tu_drm_get_param(fd, MSM_PARAM_GPU_ID, &val)) {
@@ -1383,6 +1380,12 @@ tu_knl_drm_msm_load(struct tu_instance *instance,
       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                                  "could not get CHIP ID");
       goto fail;
+   }
+
+   /* A5xx bring-up uses legacy drm/msm BO submit without VM_BIND/sparse. */
+   if (fd_dev_gen(&device->dev_id) != 5) {
+      device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;
+      device->has_sparse = device->has_vm_bind;
    }
 
    if (tu_drm_get_param(fd, MSM_PARAM_GMEM_SIZE, &val)) {

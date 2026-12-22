@@ -1,0 +1,34 @@
+/*
+ * Copyright © 2026 turnip-a5xx contributors (AI-assisted bring-up)
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef TU_A5XX_H
+#define TU_A5XX_H
+
+#include "tu_common.h"
+
+struct tu_physical_device;
+struct vk_device_extension_table;
+struct vk_features;
+struct vk_properties;
+struct u_trace;
+
+void tu_a5xx_physical_device_init(struct tu_physical_device *device);
+
+void tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
+                                   struct vk_device_extension_table *ext);
+
+void tu_a5xx_get_features(struct tu_physical_device *pdevice,
+                          struct vk_features *features);
+
+void tu_a5xx_get_properties(struct tu_physical_device *pdevice,
+                            struct vk_properties *props);
+
+bool tu_a5xx_trace_record_ts(struct u_trace *ut,
+                             void *cs,
+                             void *timestamps,
+                             uint64_t offset_B,
+                             uint32_t);
+
+#endif /* TU_A5XX_H */

@@ -8,6 +8,7 @@
  */
 
 #include "tu_device.h"
+#include "tu_a5xx.h"
 
 #ifdef MAJOR_IN_MKDEV
 #include <sys/mkdev.h>
@@ -212,6 +213,11 @@ static void
 get_device_extensions(const struct tu_physical_device *device,
                       struct vk_device_extension_table *ext)
 {
+   if (fd_dev_gen(&device->dev_id) == 5) {
+      tu_a5xx_get_device_extensions(device, ext);
+      return;
+   }
+
    bool has_gralloc = vk_android_get_ugralloc() != NULL;
    /* device->has_raytracing contains the value of the SW fuse. If the
     * device doesn't have a fuse (i.e. a740), we have to ignore it because
@@ -451,6 +457,11 @@ static void
 tu_get_features(struct tu_physical_device *pdevice,
                 struct vk_features *features)
 {
+   if (fd_dev_gen(&pdevice->dev_id) == 5) {
+      tu_a5xx_get_features(pdevice, features);
+      return;
+   }
+
    *features = (struct vk_features) { false };
 
    /* Vulkan 1.0 */
@@ -1195,6 +1206,11 @@ static void
 tu_get_properties(struct tu_physical_device *pdevice,
                   struct vk_properties *props)
 {
+   if (fd_dev_gen(&pdevice->dev_id) == 5) {
+      tu_a5xx_get_properties(pdevice, props);
+      return;
+   }
+
    /* Limits */
    props->maxImageDimension1D = (1 << 14);
    props->maxImageDimension2D = (1 << 14);
@@ -1747,6 +1763,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    }
 
    switch (fd_dev_gen(&device->dev_id)) {
+   case 5: {
+      device->dev_info = info;
+      device->info = &device->dev_info;
+      tu_a5xx_physical_device_init(device);
+      break;
+   }
    case 6:
    case 7:
    case 8: {
@@ -2883,7 +2905,14 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(
       &dispatch_table, &tu_device_entrypoints, override_initial_entrypoints);
 
+   const bool is_a5xx = fd_dev_gen(&physical_device->dev_id) == 5;
+
    switch (fd_dev_gen(&physical_device->dev_id)) {
+   case 5:
+      /* Milestone 1: leave common entrypoints installed; a5xx command/draw
+       * entrypoints will be wired here in subsequent milestones.
+       */
+      break;
    case 6:
       vk_device_dispatch_table_from_entrypoints(
          &dispatch_table, &tu_device_entrypoints_a6xx, false);
@@ -2903,7 +2932,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    /* Devices without HW multiview emulate it by replaying each draw once per
     * view, which is done by wrapping the draw entrypoints.
     */
-   if (!physical_device->info->props.has_hw_multiview) {
+   if (!is_a5xx && !physical_device->info->props.has_hw_multiview) {
       tu_install_sw_multiview_draw_entrypoints(&dispatch_table,
                                                physical_device->info);
    }
@@ -3035,13 +3064,13 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    {
       struct ir3_compiler_options ir3_options = {
-         .push_ubo_with_preamble = true,
+         .push_ubo_with_preamble = !is_a5xx,
          .disable_cache = true,
          .bindless_fb_read_descriptor = -1,
          .bindless_fb_read_slot = -1,
          .storage_16bit = physical_device->info->props.storage_16bit,
          .storage_8bit = physical_device->info->props.storage_8bit,
-         .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
+         .shared_push_consts = !is_a5xx && !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
          .uche_trap_base = physical_device->uche_trap_base,
       };
       device->compiler = ir3_compiler_create(
@@ -3124,9 +3153,10 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    global = static_cast<struct tu6_global *>(device->global_bo->map);
    device->global_bo_map = global;
-   tu_init_clear_blit_shaders(device);
+   if (!is_a5xx)
+      tu_init_clear_blit_shaders(device);
 
-   if (device->vk.enabled_features.accelerationStructure &&
+   if (!is_a5xx && device->vk.enabled_features.accelerationStructure &&
        device->vk.enabled_features.nullDescriptor) {
       result = tu_init_null_accel_struct(device);
       if (result != VK_SUCCESS) {
@@ -3135,10 +3165,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   result = tu_init_empty_shaders(device);
-   if (result != VK_SUCCESS) {
-      vk_startup_errorf(device->instance, result, "empty shaders");
-      goto fail_empty_shaders;
+   if (!is_a5xx) {
+      result = tu_init_empty_shaders(device);
+      if (result != VK_SUCCESS) {
+         vk_startup_errorf(device->instance, result, "empty shaders");
+         goto fail_empty_shaders;
+      }
    }
 
    global->predicate = 0;
@@ -3151,19 +3183,23 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    global->zero_64b = 0;
 
-   for (int i = 0; i < TU_BORDER_COLOR_BUILTIN; i++) {
-      VkClearColorValue border_color = vk_border_color_value(static_cast<VkBorderColor>(i));
-      tu6_pack_border_color(&global->bcolor_builtin[i], &border_color,
-                            vk_border_color_is_int(static_cast<VkBorderColor>(i)));
+   if (!is_a5xx) {
+      for (int i = 0; i < TU_BORDER_COLOR_BUILTIN; i++) {
+         VkClearColorValue border_color = vk_border_color_value(static_cast<VkBorderColor>(i));
+         tu6_pack_border_color(&global->bcolor_builtin[i], &border_color,
+                               vk_border_color_is_int(static_cast<VkBorderColor>(i)));
+      }
    }
 
    /* initialize to ones so ffs can be used to find unused slots */
    BITSET_ONES(device->custom_border_color);
 
-   result = tu_init_dynamic_rendering(device);
-   if (result != VK_SUCCESS) {
-      vk_startup_errorf(device->instance, result, "dynamic rendering");
-      goto fail_dynamic_rendering;
+   if (!is_a5xx) {
+      result = tu_init_dynamic_rendering(device);
+      if (result != VK_SUCCESS) {
+         vk_startup_errorf(device->instance, result, "dynamic rendering");
+         goto fail_dynamic_rendering;
+      }
    }
 
    device->mem_cache = vk_pipeline_cache_create(&device->vk, &pcc_info,
@@ -3216,24 +3252,26 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_autotune;
    }
 
-   device->autotune = new tu_autotune(device, result);
-   if (result != VK_SUCCESS)
-      goto fail_autotune;
+   if (!is_a5xx) {
+      device->autotune = new tu_autotune(device, result);
+      if (result != VK_SUCCESS)
+         goto fail_autotune;
 
-   if (autotune_disable_preempt_optimize)
-      device->autotune->disable_preempt_optimize();
+      if (autotune_disable_preempt_optimize)
+         device->autotune->disable_preempt_optimize();
 
-   result = tu_init_bin_preamble(device);
-   if (result != VK_SUCCESS)
-      goto fail_bin_preamble;
+      result = tu_init_bin_preamble(device);
+      if (result != VK_SUCCESS)
+         goto fail_bin_preamble;
 
-   if (FD_QUIRK(physical_device->info, QCTDD09112208_cmdbuf_start_cs)) {
-         result = tu_init_cmdbuf_QCTDD09112208(device);
-         if (result != VK_SUCCESS)
-            goto fail_QCTDD09112208_cmdbuf_start_cs;
+      if (FD_QUIRK(physical_device->info, QCTDD09112208_cmdbuf_start_cs)) {
+            result = tu_init_cmdbuf_QCTDD09112208(device);
+            if (result != VK_SUCCESS)
+               goto fail_QCTDD09112208_cmdbuf_start_cs;
+      }
+
+      tu_init_dbg_reg_stomper(device);
    }
-
-   tu_init_dbg_reg_stomper(device);
 
    /* Initialize a condition variable for timeline semaphore */
    pthread_condattr_t condattr;
@@ -3274,7 +3312,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                      12,
                      tu_trace_create_buffer,
                      tu_trace_destroy_buffer,
-                     TU_CALLX(device, tu_trace_record_ts),
+                     is_a5xx ? tu_a5xx_trace_record_ts : TU_CALLX(device, tu_trace_record_ts),
                      tu_trace_read_ts,
                      tu_trace_capture_data,
                      tu_trace_get_data,
@@ -3325,14 +3363,17 @@ fail_perfcntrs_pass_entries_alloc:
    tu_cs_finish(&device->sub_cs);
    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
 fail_pipeline_cache:
-   tu_destroy_dynamic_rendering(device);
+   if (!is_a5xx)
+      tu_destroy_dynamic_rendering(device);
 fail_dynamic_rendering:
-   tu_destroy_empty_shaders(device);
+   if (!is_a5xx)
+      tu_destroy_empty_shaders(device);
 fail_empty_shaders:
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);
 fail_null_accel_struct:
-   tu_destroy_clear_blit_shaders(device);
+   if (!is_a5xx)
+      tu_destroy_clear_blit_shaders(device);
 fail_global_bo_map:
    TU_RMV(resource_destroy, device, device->global_bo);
    tu_bo_finish(device, device->global_bo);
@@ -3393,11 +3434,15 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (device->wave_pvtmem_bo.bo)
       tu_bo_finish(device, device->wave_pvtmem_bo.bo);
 
-   tu_destroy_clear_blit_shaders(device);
+   const bool is_a5xx = fd_dev_gen(&device->physical_device->dev_id) == 5;
 
-   tu_destroy_empty_shaders(device);
+   if (!is_a5xx) {
+      tu_destroy_clear_blit_shaders(device);
 
-   tu_destroy_dynamic_rendering(device);
+      tu_destroy_empty_shaders(device);
+
+      tu_destroy_dynamic_rendering(device);
+   }
 
    vk_meta_device_finish(&device->vk, &device->meta);
 
