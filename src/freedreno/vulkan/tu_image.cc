@@ -8,6 +8,7 @@
  */
 
 #include "tu_image.h"
+#include "tu_a5xx.h"
 
 #include "drm-uapi/drm_fourcc.h"
 
@@ -282,6 +283,11 @@ tu_image_view_init(struct tu_device *device,
       args.filter_num_phases = sample_weights->numPhases;
    }
 
+   if (fd_dev_gen(&device->physical_device->dev_id) == 5) {
+      tu_a5xx_image_view_init(device, iview, pCreateInfo);
+      return;
+   }
+
    TU_CALLX(device, fdl6_view_init)(&iview->view, layouts, &args, device->use_z24uint_s8uint);
 
    if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
@@ -333,6 +339,10 @@ ubwc_possible(struct tu_device *device,
               uint32_t mip_levels,
               bool use_z24uint_s8uint)
 {
+   /* A5xx Vulkan bring-up does not advertise or use UBWC. */
+   if (info->chip < 6)
+      return false;
+
    /* TODO: enable for a702 */
    if (info->props.is_a702)
       return false;
@@ -1019,9 +1029,13 @@ tu_CreateImage(VkDevice _device,
       modifier = eci.drmFormatModifier;
    }
 
-   result = TU_CALLX(device, tu_image_init)(device, image, pCreateInfo,
-                                             modifier, plane_layouts,
-                                             TU_IMAGE_ID_ASSIGN);
+   result = (fd_dev_gen(&device->physical_device->dev_id) == 5)
+      ? tu_a5xx_image_init(device, image, pCreateInfo,
+                           modifier, plane_layouts,
+                           TU_IMAGE_ID_ASSIGN)
+      : TU_CALLX(device, tu_image_init)(device, image, pCreateInfo,
+                                        modifier, plane_layouts,
+                                        TU_IMAGE_ID_ASSIGN);
    if (result != VK_SUCCESS)
       goto fail;
 
@@ -1423,7 +1437,13 @@ tu_GetDeviceImageMemoryRequirements(
    struct tu_image image = {0};
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   if (fd_dev_gen(&device->physical_device->dev_id) == 5) {
+      tu_a5xx_image_init(device, &image, pInfo->pCreateInfo,
+                         DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   } else {
+      TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo,
+                                      DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   }
 
    tu_get_image_memory_requirements(device, &image, pMemoryRequirements);
 }
@@ -1531,7 +1551,13 @@ tu_GetDeviceImageSubresourceLayoutKHR(VkDevice _device,
    struct tu_image image = {0};
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   if (fd_dev_gen(&device->physical_device->dev_id) == 5) {
+      tu_a5xx_image_init(device, &image, pInfo->pCreateInfo,
+                         DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   } else {
+      TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo,
+                                      DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+   }
 
    tu_get_image_subresource_layout(&image, pInfo->pSubresource, pLayout);
 }

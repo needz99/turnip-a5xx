@@ -2909,9 +2909,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    switch (fd_dev_gen(&physical_device->dev_id)) {
    case 5:
-      /* Milestone 1: leave common entrypoints installed; a5xx command/draw
-       * entrypoints will be wired here in subsequent milestones.
-       */
+      tu_a5xx_install_device_entrypoints(&dispatch_table);
       break;
    case 6:
       vk_device_dispatch_table_from_entrypoints(

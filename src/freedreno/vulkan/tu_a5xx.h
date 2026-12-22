@@ -8,7 +8,11 @@
 
 #include "tu_common.h"
 
+struct tu_device;
+struct tu_image;
+struct tu_image_view;
 struct tu_physical_device;
+struct vk_device_dispatch_table;
 struct vk_device_extension_table;
 struct vk_features;
 struct vk_properties;
@@ -30,5 +34,18 @@ bool tu_a5xx_trace_record_ts(struct u_trace *ut,
                              void *timestamps,
                              uint64_t offset_B,
                              uint32_t);
+
+void tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt);
+
+VkResult tu_a5xx_image_init(struct tu_device *device,
+                            struct tu_image *image,
+                            const VkImageCreateInfo *pCreateInfo,
+                            uint64_t modifier,
+                            const VkSubresourceLayout *plane_layouts,
+                            int id_mode);
+
+void tu_a5xx_image_view_init(struct tu_device *device,
+                             struct tu_image_view *iview,
+                             const VkImageViewCreateInfo *pCreateInfo);
 
 #endif /* TU_A5XX_H */
