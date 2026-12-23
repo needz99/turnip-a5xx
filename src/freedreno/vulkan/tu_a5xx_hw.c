@@ -3,16 +3,25 @@
  * SPDX-License-Identifier: MIT
  *
  * Register sequences derived from src/gallium/drivers/freedreno/a5xx/
- * (fd5_emit.c, fd5_emit.h, fd5_gmem.c, fd5_draw.c, fd5_blitter.c, fd5_format.c).
+ * (fd5_emit.c, fd5_emit.h, fd5_gmem.c, fd5_draw.c, fd5_draw.h,
+ *  fd5_blitter.c, fd5_format.c, fd5_program.c, fd5_rasterizer.c,
+ *  fd5_blend.c, fd5_zsa.c, fd5_texture.c).
  */
 
 #include "tu_a5xx_hw.h"
 
+#include <string.h>
+
 #include "common/freedreno_common.h"
 #include "fd5_hw.h"
 #include "freedreno_pm4.h"
+#include "util/half_float.h"
 #include "util/u_math.h"
 #include "util/u_pack_color.h"
+
+#define A5XX_REGID_EMPTY ((uint8_t)((63 << 2) | 0))
+#define A5XX_VALIDREG(r) ((r) != A5XX_REGID_EMPTY)
+#define A5XX_HALF_REG_ID 0x100
 
 struct a5xx_buf {
    uint32_t *start;
@@ -220,6 +229,124 @@ a5xx_pipe2color(enum pipe_format format)
    }
 }
 
+static enum a5xx_vtx_fmt
+a5xx_pipe2vtx(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM: return VFMT5_8_UNORM;
+   case PIPE_FORMAT_R8_SNORM: return VFMT5_8_SNORM;
+   case PIPE_FORMAT_R8_UINT: return VFMT5_8_UINT;
+   case PIPE_FORMAT_R8_SINT: return VFMT5_8_SINT;
+   case PIPE_FORMAT_R8G8_UNORM: return VFMT5_8_8_UNORM;
+   case PIPE_FORMAT_R8G8_SNORM: return VFMT5_8_8_SNORM;
+   case PIPE_FORMAT_R8G8_UINT: return VFMT5_8_8_UINT;
+   case PIPE_FORMAT_R8G8_SINT: return VFMT5_8_8_SINT;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      return VFMT5_8_8_8_8_UNORM;
+   case PIPE_FORMAT_R8G8B8A8_SNORM: return VFMT5_8_8_8_8_SNORM;
+   case PIPE_FORMAT_R8G8B8A8_UINT: return VFMT5_8_8_8_8_UINT;
+   case PIPE_FORMAT_R8G8B8A8_SINT: return VFMT5_8_8_8_8_SINT;
+   case PIPE_FORMAT_R16_UNORM: return VFMT5_16_UNORM;
+   case PIPE_FORMAT_R16_SNORM: return VFMT5_16_SNORM;
+   case PIPE_FORMAT_R16_UINT: return VFMT5_16_UINT;
+   case PIPE_FORMAT_R16_SINT: return VFMT5_16_SINT;
+   case PIPE_FORMAT_R16_FLOAT: return VFMT5_16_FLOAT;
+   case PIPE_FORMAT_R16G16_UNORM: return VFMT5_16_16_UNORM;
+   case PIPE_FORMAT_R16G16_SNORM: return VFMT5_16_16_SNORM;
+   case PIPE_FORMAT_R16G16_UINT: return VFMT5_16_16_UINT;
+   case PIPE_FORMAT_R16G16_SINT: return VFMT5_16_16_SINT;
+   case PIPE_FORMAT_R16G16_FLOAT: return VFMT5_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16B16A16_UNORM: return VFMT5_16_16_16_16_UNORM;
+   case PIPE_FORMAT_R16G16B16A16_SNORM: return VFMT5_16_16_16_16_SNORM;
+   case PIPE_FORMAT_R16G16B16A16_UINT: return VFMT5_16_16_16_16_UINT;
+   case PIPE_FORMAT_R16G16B16A16_SINT: return VFMT5_16_16_16_16_SINT;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: return VFMT5_16_16_16_16_FLOAT;
+   case PIPE_FORMAT_R32_FLOAT: return VFMT5_32_FLOAT;
+   case PIPE_FORMAT_R32_UINT: return VFMT5_32_UINT;
+   case PIPE_FORMAT_R32_SINT: return VFMT5_32_SINT;
+   case PIPE_FORMAT_R32G32_FLOAT: return VFMT5_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32_UINT: return VFMT5_32_32_UINT;
+   case PIPE_FORMAT_R32G32_SINT: return VFMT5_32_32_SINT;
+   case PIPE_FORMAT_R32G32B32_FLOAT: return VFMT5_32_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32B32_UINT: return VFMT5_32_32_32_UINT;
+   case PIPE_FORMAT_R32G32B32_SINT: return VFMT5_32_32_32_SINT;
+   case PIPE_FORMAT_R32G32B32A32_FLOAT: return VFMT5_32_32_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32B32A32_UINT: return VFMT5_32_32_32_32_UINT;
+   case PIPE_FORMAT_R32G32B32A32_SINT: return VFMT5_32_32_32_32_SINT;
+   default:
+      return VFMT5_NONE;
+   }
+}
+
+static enum a5xx_tex_fmt
+a5xx_pipe2tex(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8_SRGB:
+   case PIPE_FORMAT_S8_UINT:
+      return TFMT5_8_UNORM;
+   case PIPE_FORMAT_R8_SNORM: return TFMT5_8_SNORM;
+   case PIPE_FORMAT_R8_UINT: return TFMT5_8_UINT;
+   case PIPE_FORMAT_R8_SINT: return TFMT5_8_SINT;
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R8G8_SRGB:
+      return TFMT5_8_8_UNORM;
+   case PIPE_FORMAT_R8G8_SNORM: return TFMT5_8_8_SNORM;
+   case PIPE_FORMAT_R8G8_UINT: return TFMT5_8_8_UINT;
+   case PIPE_FORMAT_R8G8_SINT: return TFMT5_8_8_SINT;
+   case PIPE_FORMAT_B5G6R5_UNORM: return TFMT5_5_6_5_UNORM;
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_B5G5R5X1_UNORM:
+      return TFMT5_5_5_5_1_UNORM;
+   case PIPE_FORMAT_B4G4R4A4_UNORM: return TFMT5_4_4_4_4_UNORM;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
+   case PIPE_FORMAT_X8B8G8R8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+      return TFMT5_8_8_8_8_UNORM;
+   case PIPE_FORMAT_R8G8B8A8_SNORM: return TFMT5_8_8_8_8_SNORM;
+   case PIPE_FORMAT_R8G8B8A8_UINT: return TFMT5_8_8_8_8_UINT;
+   case PIPE_FORMAT_R8G8B8A8_SINT: return TFMT5_8_8_8_8_SINT;
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_Z16_UNORM:
+      return TFMT5_16_UNORM;
+   case PIPE_FORMAT_R16_SNORM: return TFMT5_16_SNORM;
+   case PIPE_FORMAT_R16_FLOAT: return TFMT5_16_FLOAT;
+   case PIPE_FORMAT_R16_UINT: return TFMT5_16_UINT;
+   case PIPE_FORMAT_R16_SINT: return TFMT5_16_SINT;
+   case PIPE_FORMAT_R16G16_UNORM: return TFMT5_16_16_UNORM;
+   case PIPE_FORMAT_R16G16_FLOAT: return TFMT5_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: return TFMT5_16_16_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16B16A16_UNORM: return TFMT5_16_16_16_16_UNORM;
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT:
+      return TFMT5_32_FLOAT;
+   case PIPE_FORMAT_R32_UINT: return TFMT5_32_UINT;
+   case PIPE_FORMAT_R32_SINT: return TFMT5_32_SINT;
+   case PIPE_FORMAT_R32G32_FLOAT: return TFMT5_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32B32A32_FLOAT: return TFMT5_32_32_32_32_FLOAT;
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM:
+      return TFMT5_X8Z24_UNORM;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+      return TFMT5_10_10_10_2_UNORM;
+   case PIPE_FORMAT_R11G11B10_FLOAT: return TFMT5_11_11_10_FLOAT;
+   default:
+      return TFMT5_NONE;
+   }
+}
+
 static enum a3xx_color_swap
 a5xx_pipe2swap(enum pipe_format format)
 {
@@ -274,18 +401,12 @@ static enum a5xx_color_fmt
 a5xx_raw_fmt_for_cpp(uint32_t cpp)
 {
    switch (cpp) {
-   case 1:
-      return RB5_R8_UNORM;
-   case 2:
-      return RB5_R8G8_UNORM;
-   case 4:
-      return RB5_R8G8B8A8_UNORM;
-   case 8:
-      return RB5_R16G16B16A16_UNORM;
-   case 16:
-      return RB5_R32G32B32A32_FLOAT;
-   default:
-      return RB5_NONE;
+   case 1: return RB5_R8_UNORM;
+   case 2: return RB5_R8G8_UNORM;
+   case 4: return RB5_R8G8B8A8_UNORM;
+   case 8: return RB5_R16G16B16A16_UNORM;
+   case 16: return RB5_R32G32B32A32_FLOAT;
+   default: return RB5_NONE;
    }
 }
 
@@ -340,9 +461,10 @@ emit_msaa_one(struct a5xx_buf *b)
 }
 
 static void
-emit_bypass_window(struct a5xx_buf *b,
-                   uint32_t x1, uint32_t y1,
-                   uint32_t x2, uint32_t y2)
+emit_bypass_window_impl(struct a5xx_buf *b,
+                        uint32_t x1, uint32_t y1,
+                        uint32_t x2, uint32_t y2,
+                        bool for_draw)
 {
    emit_wfi(b);
    emit_reg(b, REG_A5XX_RB_CCU_CNTL, 0x10000000);
@@ -361,7 +483,7 @@ emit_bypass_window(struct a5xx_buf *b,
    emit_reg(b, REG_A5XX_RB_WINDOW_OFFSET,
             A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
 
-   emit_reg(b, REG_A5XX_RB_RENDER_CNTL, 0x0);
+   emit_reg(b, REG_A5XX_RB_RENDER_CNTL, for_draw ? 0x8 : 0x0);
    emit_reg(b, REG_A5XX_GRAS_SC_CNTL, 0x8);
    emit_msaa_one(b);
 }
@@ -568,6 +690,7 @@ tu_a5xx_hw_emit_flush_all(uint32_t *out, uint64_t ts_iova)
    emit_event(&b, PC_CCU_FLUSH_COLOR_TS, ts_iova, true);
    emit_event(&b, PC_CCU_FLUSH_DEPTH_TS, ts_iova, true);
    emit_event(&b, PC_CCU_INVALIDATE_COLOR, ts_iova, false);
+   emit_event(&b, PC_CCU_INVALIDATE_DEPTH, ts_iova, false);
    emit_cache_flush(&b);
    return (uint32_t)(b.cur - b.start);
 }
@@ -626,7 +749,7 @@ tu_a5xx_hw_clear_color_rect(uint32_t *out,
    util_pack_color_union(pfmt, &uc, &swapped);
 
    struct a5xx_buf b = { .start = out, .cur = out };
-   emit_bypass_window(&b, x1, y1, x2, y2);
+   emit_bypass_window_impl(&b, x1, y1, x2, y2, false);
 
    emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
    emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
@@ -694,7 +817,7 @@ tu_a5xx_hw_clear_ds_rect(uint32_t *out,
    const uint32_t packed = util_pack_z_stencil(pfmt, depth, stencil);
    struct a5xx_buf b = { .start = out, .cur = out };
 
-   emit_bypass_window(&b, x1, y1, x2, y2);
+   emit_bypass_window_impl(&b, x1, y1, x2, y2, false);
 
    emit_pkt4(&b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
    emit(&b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
@@ -826,5 +949,1203 @@ tu_a5xx_hw_wfi(uint32_t *out)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
    emit_wfi(&b);
+   return (uint32_t)(b.cur - b.start);
+}
+
+/* ---- Milestone 3: Graphics pipeline, state & draw emitters ---- */
+
+static enum adreno_compare_func
+vk_cmp_to_a5xx(uint32_t vk_op)
+{
+   switch (vk_op) {
+   case 0: return FUNC_NEVER;
+   case 1: return FUNC_LESS;
+   case 2: return FUNC_EQUAL;
+   case 3: return FUNC_LEQUAL;
+   case 4: return FUNC_GREATER;
+   case 5: return FUNC_NOTEQUAL;
+   case 6: return FUNC_GEQUAL;
+   case 7: return FUNC_ALWAYS;
+   default: return FUNC_ALWAYS;
+   }
+}
+
+static enum adreno_stencil_op
+vk_stencil_to_a5xx(uint32_t vk_op)
+{
+   switch (vk_op) {
+   case 0: return STENCIL_KEEP;
+   case 1: return STENCIL_ZERO;
+   case 2: return STENCIL_REPLACE;
+   case 3: return STENCIL_INCR_CLAMP;
+   case 4: return STENCIL_DECR_CLAMP;
+   case 5: return STENCIL_INVERT;
+   case 6: return STENCIL_INCR_WRAP;
+   case 7: return STENCIL_DECR_WRAP;
+   default: return STENCIL_KEEP;
+   }
+}
+
+static enum adreno_rb_blend_factor
+vk_blend_factor_to_a5xx(uint32_t f)
+{
+   switch (f) {
+   case 0: return FACTOR_ZERO;
+   case 1: return FACTOR_ONE;
+   case 2: return FACTOR_SRC_COLOR;
+   case 3: return FACTOR_ONE_MINUS_SRC_COLOR;
+   case 4: return FACTOR_DST_COLOR;
+   case 5: return FACTOR_ONE_MINUS_DST_COLOR;
+   case 6: return FACTOR_SRC_ALPHA;
+   case 7: return FACTOR_ONE_MINUS_SRC_ALPHA;
+   case 8: return FACTOR_DST_ALPHA;
+   case 9: return FACTOR_ONE_MINUS_DST_ALPHA;
+   case 10: return FACTOR_CONSTANT_COLOR;
+   case 11: return FACTOR_ONE_MINUS_CONSTANT_COLOR;
+   case 12: return FACTOR_CONSTANT_ALPHA;
+   case 13: return FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+   case 14: return FACTOR_SRC_ALPHA_SATURATE;
+   case 15: return FACTOR_SRC1_COLOR;
+   case 16: return FACTOR_ONE_MINUS_SRC1_COLOR;
+   case 17: return FACTOR_SRC1_ALPHA;
+   case 18: return FACTOR_ONE_MINUS_SRC1_ALPHA;
+   default: return FACTOR_ONE;
+   }
+}
+
+static enum a3xx_rb_blend_opcode
+vk_blend_op_to_a5xx(uint32_t op)
+{
+   switch (op) {
+   case 0: return BLEND_DST_PLUS_SRC;
+   case 1: return BLEND_SRC_MINUS_DST;
+   case 2: return BLEND_DST_MINUS_SRC;
+   case 3: return BLEND_MIN_DST_SRC;
+   case 4: return BLEND_MAX_DST_SRC;
+   default: return BLEND_DST_PLUS_SRC;
+   }
+}
+
+static enum a3xx_rop_code
+vk_logic_op_to_a5xx(uint32_t op)
+{
+   switch (op) {
+   case 0: return ROP_CLEAR;
+   case 1: return ROP_AND;
+   case 2: return ROP_AND_REVERSE;
+   case 3: return ROP_COPY;
+   case 4: return ROP_AND_INVERTED;
+   case 5: return ROP_NOOP;
+   case 6: return ROP_XOR;
+   case 7: return ROP_OR;
+   case 8: return ROP_NOR;
+   case 9: return ROP_EQUIV;
+   case 10: return ROP_INVERT;
+   case 11: return ROP_OR_REVERSE;
+   case 12: return ROP_COPY_INVERTED;
+   case 13: return ROP_OR_INVERTED;
+   case 14: return ROP_NAND;
+   case 15: return ROP_SET;
+   default: return ROP_COPY;
+   }
+}
+
+static enum adreno_pa_su_sc_draw
+vk_poly_mode_to_a5xx(uint32_t m)
+{
+   switch (m) {
+   case 1: return PC_DRAW_LINES;
+   case 2: return PC_DRAW_POINTS;
+   default: return PC_DRAW_TRIANGLES;
+   }
+}
+
+static enum pc_di_primtype
+vk_topo_to_a5xx(uint32_t topo)
+{
+   switch (topo) {
+   case 0: return DI_PT_POINTLIST;
+   case 1: return DI_PT_LINELIST;
+   case 2: return DI_PT_LINESTRIP;
+   case 3: return DI_PT_TRILIST;
+   case 4: return DI_PT_TRISTRIP;
+   case 5: return DI_PT_TRIFAN;
+   case 6: return DI_PT_LINE_ADJ;
+   case 7: return DI_PT_LINESTRIP_ADJ;
+   case 8: return DI_PT_TRI_ADJ;
+   case 9: return DI_PT_TRISTRIP_ADJ;
+   default: return DI_PT_TRILIST;
+   }
+}
+
+static enum a5xx_tex_filter
+vk_filter_to_a5xx(uint32_t f, bool aniso)
+{
+   if (f == 1)
+      return aniso ? A5XX_TEX_ANISO : A5XX_TEX_LINEAR;
+   return A5XX_TEX_NEAREST;
+}
+
+static enum a5xx_tex_clamp
+vk_addr_to_a5xx(uint32_t mode, bool *needs_border)
+{
+   switch (mode) {
+   case 0: return A5XX_TEX_REPEAT;
+   case 1: return A5XX_TEX_MIRROR_REPEAT;
+   case 2: return A5XX_TEX_CLAMP_TO_EDGE;
+   case 3:
+      *needs_border = true;
+      return A5XX_TEX_CLAMP_TO_BORDER;
+   case 4: return A5XX_TEX_MIRROR_CLAMP;
+   default: return A5XX_TEX_REPEAT;
+   }
+}
+
+static enum a5xx_tex_swiz
+swiz_to_a5xx(unsigned char s)
+{
+   switch (s) {
+   case PIPE_SWIZZLE_X: return A5XX_TEX_X;
+   case PIPE_SWIZZLE_Y: return A5XX_TEX_Y;
+   case PIPE_SWIZZLE_Z: return A5XX_TEX_Z;
+   case PIPE_SWIZZLE_W: return A5XX_TEX_W;
+   case PIPE_SWIZZLE_0: return A5XX_TEX_ZERO;
+   case PIPE_SWIZZLE_1: return A5XX_TEX_ONE;
+   default: return A5XX_TEX_X;
+   }
+}
+
+uint32_t
+tu_a5xx_hw_emit_window(uint32_t *out,
+                       uint32_t x1, uint32_t y1,
+                       uint32_t x2, uint32_t y2,
+                       bool for_draw)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_bypass_window_impl(&b, x1, y1, x2, y2, for_draw);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_mrt(uint32_t *out,
+                    uint32_t nr_bufs,
+                    const struct tu_a5xx_hw_mrt *bufs,
+                    bool dual_src_blend)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   uint8_t mrt_comp[8] = {0};
+
+   for (uint32_t i = 0; i < 8; i++) {
+      enum a5xx_color_fmt fmt = 0;
+      enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
+      enum a3xx_color_swap swap = WZYX;
+      bool srgb = false, sint = false, is_uint = false;
+      uint32_t stride = 0, size = 0;
+      uint64_t addr = 0;
+
+      if (i < nr_bufs && bufs[i].valid) {
+         fmt = a5xx_pipe2color(bufs[i].format);
+         tile_mode = (enum a5xx_tile_mode)bufs[i].tile_mode;
+         swap = tile_mode ? WZYX : a5xx_pipe2swap(bufs[i].format);
+         srgb = util_format_is_srgb(bufs[i].format);
+         sint = util_format_is_pure_sint(bufs[i].format);
+         is_uint = util_format_is_pure_uint(bufs[i].format);
+         stride = bufs[i].stride;
+         size = bufs[i].layer_stride;
+         addr = bufs[i].iova;
+         mrt_comp[i] = 0xf;
+      }
+
+      emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(i), 5);
+      emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(tile_mode) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(swap) |
+               COND(srgb, A5XX_RB_MRT_BUF_INFO_COLOR_SRGB));
+      emit(&b, A5XX_RB_MRT_PITCH(stride));
+      emit(&b, A5XX_RB_MRT_ARRAY_PITCH(size));
+      emit_qw(&b, addr);
+
+      emit_reg(&b, REG_A5XX_SP_FS_MRT_REG(i),
+               A5XX_SP_FS_MRT_REG_COLOR_FORMAT(fmt) |
+               COND(sint, A5XX_SP_FS_MRT_REG_COLOR_SINT) |
+               COND(is_uint, A5XX_SP_FS_MRT_REG_COLOR_UINT) |
+               COND(srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
+
+      emit_pkt4(&b, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
+      emit(&b, 0x0);
+      emit(&b, 0x0);
+      emit(&b, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
+      emit(&b, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
+   }
+
+   if (dual_src_blend)
+      mrt_comp[1] = 0xf;
+
+   emit_reg(&b, REG_A5XX_RB_RENDER_COMPONENTS,
+            A5XX_RB_RENDER_COMPONENTS_RT0(mrt_comp[0]) |
+            A5XX_RB_RENDER_COMPONENTS_RT1(mrt_comp[1]) |
+            A5XX_RB_RENDER_COMPONENTS_RT2(mrt_comp[2]) |
+            A5XX_RB_RENDER_COMPONENTS_RT3(mrt_comp[3]) |
+            A5XX_RB_RENDER_COMPONENTS_RT4(mrt_comp[4]) |
+            A5XX_RB_RENDER_COMPONENTS_RT5(mrt_comp[5]) |
+            A5XX_RB_RENDER_COMPONENTS_RT6(mrt_comp[6]) |
+            A5XX_RB_RENDER_COMPONENTS_RT7(mrt_comp[7]));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_zs(uint32_t *out, const struct tu_a5xx_hw_zs *zs)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   if (zs && zs->valid) {
+      const enum a5xx_depth_format dfmt = a5xx_pipe2depth(zs->format);
+      emit_pkt4(&b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+      emit(&b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+      emit_qw(&b, zs->iova);
+      emit(&b, A5XX_RB_DEPTH_BUFFER_PITCH(zs->stride));
+      emit(&b, A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(zs->layer_stride));
+
+      emit_reg(&b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
+               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+
+      emit_pkt4(&b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
+
+      emit_pkt4(&b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
+      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
+      emit_pkt4(&b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
+      emit(&b, 0x0); emit(&b, 0x0);
+   } else {
+      emit_pkt4(&b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+      emit(&b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
+      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
+
+      emit_reg(&b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
+               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
+
+      emit_pkt4(&b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
+   }
+   emit_reg(&b, REG_A5XX_RB_STENCIL_INFO, 0x0);
+   return (uint32_t)(b.cur - b.start);
+}
+
+static void
+emit_shader_load(struct a5xx_buf *b, enum a4xx_state_block sb,
+                 uint64_t iova, uint32_t instrlen)
+{
+   emit_pkt7(b, CP_LOAD_STATE4, 3);
+   emit(b, CP_LOAD_STATE4_0_DST_OFF(0) |
+           CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+           CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+           CP_LOAD_STATE4_0_NUM_UNIT(instrlen));
+   emit(b, CP_LOAD_STATE4_1_EXT_SRC_ADDR((uint32_t)(iova & ~0x3u)) |
+           CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER));
+   emit(b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI((uint32_t)(iova >> 32)));
+}
+
+static void
+emit_shader_obj(struct a5xx_buf *b, uint16_t reg,
+                uint64_t iova, uint64_t pvt_iova,
+                uint32_t per_fiber, uint32_t per_sp)
+{
+   emit_pkt4(b, reg, 6);
+   emit_qw(b, iova);
+   emit(b, A5XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(per_fiber) |
+           A5XX_SP_VS_PVT_MEM_PARAM_HWSTACKOFFSET(per_sp));
+   emit_qw(b, pvt_iova);
+   emit(b, A5XX_SP_VS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(per_sp));
+}
+
+uint32_t
+tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const struct tu_a5xx_hw_stage_vs *vs = &prog->vs;
+   const struct tu_a5xx_hw_stage_fs *fs = &prog->fs;
+
+   uint32_t vs_instrlen = vs->instrlen;
+   uint32_t fs_instrlen = fs->instrlen;
+   if (vs_instrlen + fs_instrlen > 64) {
+      if (fs_instrlen < 64)
+         vs_instrlen = 0;
+      else if (vs_instrlen < 64)
+         fs_instrlen = 0;
+      else
+         vs_instrlen = fs_instrlen = 0;
+   }
+
+   const uint32_t vs_constoff = 0;
+   const uint32_t fs_constoff = vs->constlen;
+   const uint32_t vs_instroff = 0;
+   const uint32_t fs_instroff = 64 - fs_instrlen;
+   const enum a3xx_threadsize fssz =
+      fs->double_threadsize ? FOUR_QUADS : TWO_QUADS;
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_VS_CONFIG, 5);
+   emit(&b, A5XX_HLSQ_VS_CONFIG_CONSTOBJECTOFFSET(vs_constoff) |
+            A5XX_HLSQ_VS_CONFIG_SHADEROBJOFFSET(vs_instroff) |
+            A5XX_HLSQ_VS_CONFIG_ENABLED);
+   emit(&b, A5XX_HLSQ_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) |
+            A5XX_HLSQ_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) |
+            A5XX_HLSQ_FS_CONFIG_ENABLED);
+   emit(&b, A5XX_HLSQ_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_HLSQ_HS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+   emit(&b, A5XX_HLSQ_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_HLSQ_DS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+   emit(&b, A5XX_HLSQ_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_HLSQ_GS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+
+   emit_reg(&b, REG_A5XX_HLSQ_CS_CONFIG, 0x0);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_VS_CNTL, 5);
+   emit(&b, A5XX_HLSQ_VS_CNTL_INSTRLEN(vs_instrlen) |
+            COND(vs->has_ssbo, A5XX_HLSQ_VS_CNTL_SSBO_ENABLE));
+   emit(&b, A5XX_HLSQ_FS_CNTL_INSTRLEN(fs_instrlen) |
+            COND(fs->has_ssbo, A5XX_HLSQ_FS_CNTL_SSBO_ENABLE));
+   emit(&b, 0x0);
+   emit(&b, 0x0);
+   emit(&b, 0x0);
+
+   emit_pkt4(&b, REG_A5XX_SP_VS_CONFIG, 5);
+   emit(&b, A5XX_SP_VS_CONFIG_CONSTOBJECTOFFSET(vs_constoff) |
+            A5XX_SP_VS_CONFIG_SHADEROBJOFFSET(vs_instroff) |
+            A5XX_SP_VS_CONFIG_ENABLED);
+   emit(&b, A5XX_SP_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) |
+            A5XX_SP_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) |
+            A5XX_SP_FS_CONFIG_ENABLED);
+   emit(&b, A5XX_SP_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_SP_HS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+   emit(&b, A5XX_SP_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_SP_DS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+   emit(&b, A5XX_SP_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+            A5XX_SP_GS_CONFIG_SHADEROBJOFFSET(fs_instroff));
+
+   emit_reg(&b, REG_A5XX_SP_CS_CONFIG, 0x0);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_VS_CONSTLEN, 2);
+   emit(&b, vs->constlen);
+   emit(&b, vs_instrlen);
+   emit_pkt4(&b, REG_A5XX_HLSQ_FS_CONSTLEN, 2);
+   emit(&b, fs->constlen);
+   emit(&b, fs_instrlen);
+   emit_pkt4(&b, REG_A5XX_HLSQ_HS_CONSTLEN, 2);
+   emit(&b, 0); emit(&b, 0);
+   emit_pkt4(&b, REG_A5XX_HLSQ_DS_CONSTLEN, 2);
+   emit(&b, 0); emit(&b, 0);
+   emit_pkt4(&b, REG_A5XX_HLSQ_GS_CONSTLEN, 2);
+   emit(&b, 0); emit(&b, 0);
+   emit_pkt4(&b, REG_A5XX_HLSQ_CS_CONSTLEN, 2);
+   emit(&b, 0); emit(&b, 0);
+
+   emit_reg(&b, REG_A5XX_SP_VS_CTRL_REG0,
+            A5XX_SP_VS_CTRL_REG0_HALFREGFOOTPRINT(vs->max_half_reg + 1) |
+            A5XX_SP_VS_CTRL_REG0_FULLREGFOOTPRINT(vs->max_reg + 1) |
+            COND(vs_instrlen != 0, A5XX_SP_VS_CTRL_REG0_BUFFER) |
+            0x2 |
+            A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(vs->branchstack) |
+            COND(vs->need_pixlod, A5XX_SP_VS_CTRL_REG0_PIXLODENABLE));
+
+   emit_pkt4(&b, REG_A5XX_VPC_VAR_DISABLE(0), 4);
+   emit(&b, ~prog->varmask[0]);
+   emit(&b, ~prog->varmask[1]);
+   emit(&b, ~prog->varmask[2]);
+   emit(&b, ~prog->varmask[3]);
+
+   for (uint32_t i = 0, j = 0; i < 16 && j < prog->var_cnt; i++) {
+      uint32_t reg = 0;
+      reg |= A5XX_SP_VS_OUT_REG_A_REGID(prog->var[j].regid);
+      reg |= A5XX_SP_VS_OUT_REG_A_COMPMASK(prog->var[j].compmask);
+      j++;
+      if (j < prog->var_cnt) {
+         reg |= A5XX_SP_VS_OUT_REG_B_REGID(prog->var[j].regid);
+         reg |= A5XX_SP_VS_OUT_REG_B_COMPMASK(prog->var[j].compmask);
+         j++;
+      }
+      emit_reg(&b, REG_A5XX_SP_VS_OUT_REG(i), reg);
+   }
+
+   for (uint32_t i = 0, j = 0; i < 8 && j < prog->var_cnt; i++) {
+      uint32_t reg = 0;
+      reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC0(prog->var[j++].loc);
+      if (j < prog->var_cnt)
+         reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC1(prog->var[j++].loc);
+      if (j < prog->var_cnt)
+         reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC2(prog->var[j++].loc);
+      if (j < prog->var_cnt)
+         reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC3(prog->var[j++].loc);
+      emit_reg(&b, REG_A5XX_SP_VS_VPC_DST_REG(i), reg);
+   }
+
+   emit_shader_obj(&b, REG_A5XX_SP_VS_OBJ_START,
+                   vs->iova, vs->pvtmem_iova,
+                   vs->pvtmem_per_fiber, vs->pvtmem_per_sp);
+   if (vs_instrlen)
+      emit_shader_load(&b, SB4_VS_SHADER, vs->iova, vs_instrlen);
+
+   emit_reg(&b, REG_A5XX_PC_PRIM_VTX_CNTL,
+            COND(vs->writes_psize, A5XX_PC_PRIM_VTX_CNTL_PSIZE));
+   emit_reg(&b, REG_A5XX_SP_PRIMITIVE_CNTL,
+            A5XX_SP_PRIMITIVE_CNTL_VSOUT(prog->var_cnt));
+   emit_reg(&b, REG_A5XX_VPC_CNTL_0,
+            A5XX_VPC_CNTL_0_STRIDE_IN_VPC(prog->max_loc) |
+            COND(fs->total_in_gt0, A5XX_VPC_CNTL_0_VARYING) |
+            0x10000);
+
+   emit_shader_obj(&b, REG_A5XX_SP_FS_OBJ_START,
+                   fs->iova, fs->pvtmem_iova,
+                   fs->pvtmem_per_fiber, fs->pvtmem_per_sp);
+
+   const uint32_t zwcoord_regid =
+      A5XX_VALIDREG(fs->coord_regid) ? (fs->coord_regid + 2) : A5XX_REGID_EMPTY;
+   const bool need_lin_pix =
+      fs->fragcoord_compmask != 0 || fs->frag_face ||
+      A5XX_VALIDREG(fs->ij_regid[6]) || A5XX_VALIDREG(fs->ij_regid[1]);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_CONTROL_0_REG, 5);
+   emit(&b, A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(fssz) |
+            A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(TWO_QUADS) |
+            0x00000880);
+   emit(&b, A5XX_HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD(63));
+   emit(&b, A5XX_HLSQ_CONTROL_2_REG_FACEREGID(fs->face_regid) |
+            A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(fs->samp_id_regid) |
+            A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(fs->samp_mask_regid) |
+            A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(fs->ij_regid[6]));
+   emit(&b, A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(fs->ij_regid[0]) |
+            A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(fs->ij_regid[1]) |
+            A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[2]) |
+            A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(fs->ij_regid[3]));
+   emit(&b, A5XX_HLSQ_CONTROL_4_REG_XYCOORDREGID(fs->coord_regid) |
+            A5XX_HLSQ_CONTROL_4_REG_ZWCOORDREGID(zwcoord_regid) |
+            A5XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(fs->ij_regid[4]) |
+            A5XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(fs->ij_regid[5]));
+
+   emit_reg(&b, REG_A5XX_SP_FS_CTRL_REG0,
+            COND(fs->total_in_gt0, A5XX_SP_FS_CTRL_REG0_VARYING) |
+            0x40002 |
+            COND(fs_instrlen != 0, A5XX_SP_FS_CTRL_REG0_BUFFER) |
+            A5XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
+            A5XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fs->max_half_reg + 1) |
+            A5XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fs->max_reg + 1) |
+            A5XX_SP_FS_CTRL_REG0_BRANCHSTACK(fs->branchstack) |
+            COND(fs->need_pixlod, A5XX_SP_FS_CTRL_REG0_PIXLODENABLE));
+
+   emit_reg(&b, REG_A5XX_HLSQ_UPDATE_CNTL, 0x020fffff);
+   emit_reg(&b, REG_A5XX_VPC_GS_SIV_CNTL, 0x0000ffff);
+   emit_reg(&b, REG_A5XX_SP_SP_CNTL, 0x00000010);
+
+   emit_reg(&b, REG_A5XX_GRAS_CNTL,
+            COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_GRAS_CNTL_IJ_PERSP_PIXEL) |
+            COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_GRAS_CNTL_IJ_PERSP_CENTROID) |
+            COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_GRAS_CNTL_IJ_PERSP_SAMPLE) |
+            COND(need_lin_pix, A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL) |
+            COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_GRAS_CNTL_IJ_LINEAR_CENTROID) |
+            COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_GRAS_CNTL_IJ_LINEAR_SAMPLE) |
+            COND(fs->fragcoord_compmask != 0,
+                 A5XX_GRAS_CNTL_COORD_MASK(fs->fragcoord_compmask)));
+
+   emit_pkt4(&b, REG_A5XX_RB_RENDER_CONTROL0, 2);
+   emit(&b, COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_PIXEL) |
+            COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_CENTROID) |
+            COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_SAMPLE) |
+            COND(need_lin_pix, A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL) |
+            COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_CENTROID) |
+            COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_SAMPLE) |
+            COND(fs->fragcoord_compmask != 0,
+                 A5XX_RB_RENDER_CONTROL0_COORD_MASK(fs->fragcoord_compmask)));
+   emit(&b, COND(A5XX_VALIDREG(fs->samp_mask_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEMASK) |
+            COND(fs->frag_face, A5XX_RB_RENDER_CONTROL1_FACENESS) |
+            COND(A5XX_VALIDREG(fs->samp_id_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEID) |
+            COND(A5XX_VALIDREG(fs->ij_regid[6]), A5XX_RB_RENDER_CONTROL1_CENTERRHW) |
+            COND(fs->sample_shading, A5XX_RB_RENDER_CONTROL1_SAMPLEMODE(3)));
+
+   emit_pkt4(&b, REG_A5XX_SP_FS_OUTPUT_REG(0), 8);
+   for (uint32_t i = 0; i < 8; i++) {
+      emit(&b, A5XX_SP_FS_OUTPUT_REG_REGID(fs->color_regid[i]) |
+               COND(fs->color_regid[i] & A5XX_HALF_REG_ID,
+                    A5XX_SP_FS_OUTPUT_REG_HALF_PRECISION));
+   }
+
+   emit_reg(&b, REG_A5XX_VPC_PACK,
+            A5XX_VPC_PACK_NUMNONPOSVAR(prog->pos_loc) |
+            A5XX_VPC_PACK_PSIZELOC(prog->psize_loc));
+
+   emit_pkt4(&b, REG_A5XX_VPC_VARYING_INTERP_MODE(0), 8);
+   for (uint32_t i = 0; i < 8; i++)
+      emit(&b, fs->vinterp[i]);
+   emit_pkt4(&b, REG_A5XX_VPC_VARYING_PS_REPL_MODE(0), 8);
+   for (uint32_t i = 0; i < 8; i++)
+      emit(&b, fs->vpsrepl[i]);
+
+   const uint8_t clip_cull = vs->clip_mask | vs->cull_mask;
+   emit_reg(&b, REG_A5XX_GRAS_VS_CL_CNTL,
+            A5XX_GRAS_VS_CL_CNTL_CLIP_MASK(vs->clip_mask) |
+            A5XX_GRAS_VS_CL_CNTL_CULL_MASK(vs->cull_mask));
+   emit_reg(&b, REG_A5XX_VPC_CLIP_CNTL,
+            A5XX_VPC_CLIP_CNTL_CLIP_MASK(clip_cull) |
+            A5XX_VPC_CLIP_CNTL_CLIP_DIST_03_LOC(prog->clip0_loc) |
+            A5XX_VPC_CLIP_CNTL_CLIP_DIST_47_LOC(prog->clip1_loc));
+   emit_reg(&b, REG_A5XX_PC_CLIP_CNTL,
+            A5XX_PC_CLIP_CNTL_CLIP_MASK(vs->clip_mask));
+
+   if (fs_instrlen)
+      emit_shader_load(&b, SB4_FS_SHADER, fs->iova, fs_instrlen);
+
+   emit_pkt4(&b, REG_A5XX_VFD_CONTROL_1, 5);
+   emit(&b, A5XX_VFD_CONTROL_1_REGID4VTX(vs->vertex_regid) |
+            A5XX_VFD_CONTROL_1_REGID4INST(vs->instance_regid) | 0xfc0000);
+   emit(&b, 0x0000fcfc);
+   emit(&b, 0x0000fcfc);
+   emit(&b, 0x000000fc);
+   emit(&b, 0x00000000);
+
+   uint32_t nr = prog->rasterizer_discard ? 0 : prog->nr_cbufs;
+   bool dual = false;
+   if (!prog->rasterizer_discard && fs->dual_src_blend) {
+      nr = 2;
+      dual = true;
+   }
+   emit_reg(&b, REG_A5XX_RB_FS_OUTPUT_CNTL,
+            A5XX_RB_FS_OUTPUT_CNTL_MRT(nr) |
+            COND(dual, A5XX_RB_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
+            COND(fs->writes_pos, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_Z) |
+            COND(fs->writes_smask, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK));
+   emit_reg(&b, REG_A5XX_SP_FS_OUTPUT_CNTL,
+            A5XX_SP_FS_OUTPUT_CNTL_MRT(nr) |
+            COND(dual, A5XX_SP_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
+            A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(fs->posz_regid) |
+            A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(fs->smask_regid));
+
+   const bool fragz = fs->no_earlyz || fs->has_kill || fs->writes_pos;
+   emit_reg(&b, REG_A5XX_RB_DEPTH_PLANE_CNTL,
+            COND(fragz, A5XX_RB_DEPTH_PLANE_CNTL_FRAG_WRITES_Z) |
+            COND(fragz && fs->fragcoord_compmask != 0,
+                 A5XX_RB_DEPTH_PLANE_CNTL_UNK1));
+   emit_reg(&b, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL,
+            COND(fragz, A5XX_GRAS_SU_DEPTH_PLANE_CNTL_FRAG_WRITES_Z) |
+            COND(fragz && fs->fragcoord_compmask != 0,
+                 A5XX_GRAS_SU_DEPTH_PLANE_CNTL_UNK1));
+
+   emit_reg(&b, REG_A5XX_VPC_SO_OVERRIDE, 0x0);
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_vtx_bufs(uint32_t *out,
+                         uint32_t count,
+                         const struct tu_a5xx_hw_vtx_attr *attrs)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   uint32_t emitted = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const struct tu_a5xx_hw_vtx_attr *a = &attrs[i];
+      const enum a5xx_vtx_fmt fmt = a5xx_pipe2vtx(a->format);
+      if (fmt == VFMT5_NONE)
+         continue;
+      const bool is_int = util_format_is_pure_integer(a->format);
+
+      emit_pkt4(&b, REG_A5XX_VFD_FETCH(emitted), 4);
+      emit_qw(&b, a->iova);
+      emit(&b, a->size);
+      emit(&b, a->stride);
+
+      emit_pkt4(&b, REG_A5XX_VFD_DECODE(emitted), 2);
+      emit(&b, A5XX_VFD_DECODE_INSTR_IDX(emitted) |
+               A5XX_VFD_DECODE_INSTR_FORMAT(fmt) |
+               COND(a->divisor != 0, A5XX_VFD_DECODE_INSTR_INSTANCED) |
+               A5XX_VFD_DECODE_INSTR_SWAP(a5xx_pipe2swap(a->format)) |
+               A5XX_VFD_DECODE_INSTR_UNK30 |
+               COND(!is_int, A5XX_VFD_DECODE_INSTR_FLOAT));
+      emit(&b, MAX2(1u, a->divisor));
+
+      emit_reg(&b, REG_A5XX_VFD_DEST_CNTL(emitted),
+               A5XX_VFD_DEST_CNTL_INSTR_WRITEMASK(a->compmask) |
+               A5XX_VFD_DEST_CNTL_INSTR_REGID(a->regid));
+      emitted++;
+   }
+
+   emit_reg(&b, REG_A5XX_VFD_CONTROL_0, A5XX_VFD_CONTROL_0_VTXCNT(emitted));
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_rast(uint32_t *out,
+                     const struct tu_a5xx_hw_rast *r,
+                     uint32_t max_loc,
+                     bool prim_restart)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   uint32_t su_cntl = A5XX_GRAS_SU_CNTL_LINEHALFWIDTH(r->line_width / 2.0f) |
+                      A5XX_GRAS_SU_CNTL_LINE_MODE(BRESENHAM);
+   if (r->cull_front)
+      su_cntl |= A5XX_GRAS_SU_CNTL_CULL_FRONT;
+   if (r->cull_back)
+      su_cntl |= A5XX_GRAS_SU_CNTL_CULL_BACK;
+   if (!r->front_ccw)
+      su_cntl |= A5XX_GRAS_SU_CNTL_FRONT_CW;
+   if (r->depth_bias_enable)
+      su_cntl |= A5XX_GRAS_SU_CNTL_POLY_OFFSET;
+
+   uint32_t pc_rast =
+      A5XX_PC_RASTER_CNTL_POLYMODE_FRONT_PTYPE(vk_poly_mode_to_a5xx(r->fill_front)) |
+      A5XX_PC_RASTER_CNTL_POLYMODE_BACK_PTYPE(vk_poly_mode_to_a5xx(r->fill_back));
+   if (r->fill_front != 0 || r->fill_back != 0)
+      pc_rast |= A5XX_PC_RASTER_CNTL_POLYMODE_ENABLE;
+
+   uint32_t cl_cntl = 0;
+   if (r->depth_clamp) {
+      cl_cntl |= A5XX_GRAS_CL_CNTL_ZNEAR_CLIP_DISABLE |
+                 A5XX_GRAS_CL_CNTL_ZFAR_CLIP_DISABLE |
+                 A5XX_GRAS_CL_CNTL_Z_CLAMP_ENABLE;
+   }
+   if (r->clip_halfz)
+      cl_cntl |= A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z;
+
+   emit_reg(&b, REG_A5XX_GRAS_SU_CNTL, su_cntl);
+   emit_pkt4(&b, REG_A5XX_GRAS_SU_POINT_MINMAX, 2);
+   emit(&b, A5XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) |
+            A5XX_GRAS_SU_POINT_MINMAX_MAX(4092.0f));
+   emit(&b, A5XX_GRAS_SU_POINT_SIZE(1.0f));
+
+   emit_pkt4(&b, REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
+   emit(&b, A5XX_GRAS_SU_POLY_OFFSET_SCALE(r->depth_bias_slope));
+   emit(&b, A5XX_GRAS_SU_POLY_OFFSET_OFFSET(r->depth_bias_constant));
+   emit(&b, A5XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(r->depth_bias_clamp));
+
+   emit_reg(&b, REG_A5XX_PC_RASTER_CNTL, pc_rast);
+   emit_reg(&b, REG_A5XX_GRAS_CL_CNTL, cl_cntl);
+
+   emit_reg(&b, REG_A5XX_PC_PRIMITIVE_CNTL,
+            COND(r->provoking_last, A5XX_PC_PRIMITIVE_CNTL_PROVOKING_VTX_LAST) |
+            A5XX_PC_PRIMITIVE_CNTL_STRIDE_IN_VPC(max_loc) |
+            COND(prim_restart, A5XX_PC_PRIMITIVE_CNTL_PRIMITIVE_RESTART));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_blend(uint32_t *out,
+                      const struct tu_a5xx_hw_blend *bl,
+                      const enum pipe_format *rt_fmts)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a3xx_rop_code rop =
+      bl->logic_op_enable ? vk_logic_op_to_a5xx(bl->logic_op) : ROP_COPY;
+   uint32_t mrt_blend = 0;
+
+   for (uint32_t i = 0; i < 8; i++) {
+      const struct tu_a5xx_hw_rt_blend *rt =
+         (i < bl->rt_count) ? &bl->rt[i] : (bl->rt_count ? &bl->rt[0] : NULL);
+      const enum pipe_format pfmt = rt_fmts ? rt_fmts[i] : PIPE_FORMAT_NONE;
+      const bool is_int = pfmt != PIPE_FORMAT_NONE && util_format_is_pure_integer(pfmt);
+      const bool has_alpha = pfmt == PIPE_FORMAT_NONE || util_format_has_alpha(pfmt);
+
+      uint32_t control = A5XX_RB_MRT_CONTROL_ROP_CODE(rop) |
+                         COND(bl->logic_op_enable, A5XX_RB_MRT_CONTROL_ROP_ENABLE) |
+                         A5XX_RB_MRT_CONTROL_COMPONENT_ENABLE(rt ? rt->write_mask : 0xf);
+      uint32_t blend_ctrl = 0;
+
+      if (rt && rt->blend_enable && !is_int) {
+         control |= A5XX_RB_MRT_CONTROL_BLEND |
+                    COND(has_alpha, A5XX_RB_MRT_CONTROL_BLEND2);
+         blend_ctrl =
+            A5XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(vk_blend_factor_to_a5xx(rt->rgb_src)) |
+            A5XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE(vk_blend_op_to_a5xx(rt->rgb_op)) |
+            A5XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(vk_blend_factor_to_a5xx(rt->rgb_dst)) |
+            A5XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(vk_blend_factor_to_a5xx(rt->alpha_src)) |
+            A5XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE(vk_blend_op_to_a5xx(rt->alpha_op)) |
+            A5XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(vk_blend_factor_to_a5xx(rt->alpha_dst));
+         mrt_blend |= (1u << i);
+      }
+      if (is_int) {
+         control &= A5XX_RB_MRT_CONTROL_COMPONENT_ENABLE__MASK;
+         control |= A5XX_RB_MRT_CONTROL_ROP_CODE(ROP_COPY);
+      }
+
+      emit_reg(&b, REG_A5XX_RB_MRT_CONTROL(i), control);
+      emit_reg(&b, REG_A5XX_RB_MRT_BLEND_CONTROL(i), blend_ctrl);
+   }
+
+   emit_reg(&b, REG_A5XX_SP_BLEND_CNTL,
+            A5XX_SP_BLEND_CNTL_ENABLE_BLEND(mrt_blend) |
+            A5XX_SP_BLEND_CNTL_UNK8 |
+            COND(bl->alpha_to_coverage, A5XX_SP_BLEND_CNTL_ALPHA_TO_COVERAGE));
+   emit_reg(&b, REG_A5XX_RB_BLEND_CNTL,
+            A5XX_RB_BLEND_CNTL_ENABLE_BLEND(mrt_blend) |
+            COND(bl->alpha_to_coverage, A5XX_RB_BLEND_CNTL_ALPHA_TO_COVERAGE) |
+            COND(bl->alpha_to_one, A5XX_RB_BLEND_CNTL_ALPHA_TO_ONE) |
+            A5XX_RB_BLEND_CNTL_INDEPENDENT_BLEND |
+            A5XX_RB_BLEND_CNTL_SAMPLE_MASK(bl->sample_mask));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_blend_color(uint32_t *out, const float c[4])
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt4(&b, REG_A5XX_RB_BLEND_RED, 8);
+   emit(&b, A5XX_RB_BLEND_RED_FLOAT(c[0]) |
+            A5XX_RB_BLEND_RED_UINT(CLAMP(c[0], 0.f, 1.f) * 0xff) |
+            A5XX_RB_BLEND_RED_SINT(CLAMP(c[0], -1.f, 1.f) * 0x7f));
+   emit(&b, A5XX_RB_BLEND_RED_F32(c[0]));
+   emit(&b, A5XX_RB_BLEND_GREEN_FLOAT(c[1]) |
+            A5XX_RB_BLEND_GREEN_UINT(CLAMP(c[1], 0.f, 1.f) * 0xff) |
+            A5XX_RB_BLEND_GREEN_SINT(CLAMP(c[1], -1.f, 1.f) * 0x7f));
+   emit(&b, A5XX_RB_BLEND_RED_F32(c[1]));
+   emit(&b, A5XX_RB_BLEND_BLUE_FLOAT(c[2]) |
+            A5XX_RB_BLEND_BLUE_UINT(CLAMP(c[2], 0.f, 1.f) * 0xff) |
+            A5XX_RB_BLEND_BLUE_SINT(CLAMP(c[2], -1.f, 1.f) * 0x7f));
+   emit(&b, A5XX_RB_BLEND_BLUE_F32(c[2]));
+   emit(&b, A5XX_RB_BLEND_ALPHA_FLOAT(c[3]) |
+            A5XX_RB_BLEND_ALPHA_UINT(CLAMP(c[3], 0.f, 1.f) * 0xff) |
+            A5XX_RB_BLEND_ALPHA_SINT(CLAMP(c[3], -1.f, 1.f) * 0x7f));
+   emit(&b, A5XX_RB_BLEND_ALPHA_F32(c[3]));
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_zsa(uint32_t *out,
+                    const struct tu_a5xx_hw_zsa *zsa,
+                    bool color0_is_int)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   (void)color0_is_int;
+
+   uint32_t depth_cntl = A5XX_RB_DEPTH_CNTL_ZFUNC(vk_cmp_to_a5xx(zsa->depth_func));
+   if (zsa->depth_test)
+      depth_cntl |= A5XX_RB_DEPTH_CNTL_Z_TEST_ENABLE |
+                    A5XX_RB_DEPTH_CNTL_Z_READ_ENABLE;
+   if (zsa->depth_write)
+      depth_cntl |= A5XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE;
+   if (zsa->depth_clamp)
+      depth_cntl |= A5XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE;
+
+   uint32_t stencil_cntl = 0;
+   if (zsa->stencil_test) {
+      stencil_cntl =
+         A5XX_RB_STENCIL_CONTROL_STENCIL_READ |
+         A5XX_RB_STENCIL_CONTROL_STENCIL_ENABLE |
+         A5XX_RB_STENCIL_CONTROL_FUNC(vk_cmp_to_a5xx(zsa->front.func)) |
+         A5XX_RB_STENCIL_CONTROL_FAIL(vk_stencil_to_a5xx(zsa->front.fail_op)) |
+         A5XX_RB_STENCIL_CONTROL_ZPASS(vk_stencil_to_a5xx(zsa->front.pass_op)) |
+         A5XX_RB_STENCIL_CONTROL_ZFAIL(vk_stencil_to_a5xx(zsa->front.zfail_op)) |
+         A5XX_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF |
+         A5XX_RB_STENCIL_CONTROL_FUNC_BF(vk_cmp_to_a5xx(zsa->back.func)) |
+         A5XX_RB_STENCIL_CONTROL_FAIL_BF(vk_stencil_to_a5xx(zsa->back.fail_op)) |
+         A5XX_RB_STENCIL_CONTROL_ZPASS_BF(vk_stencil_to_a5xx(zsa->back.pass_op)) |
+         A5XX_RB_STENCIL_CONTROL_ZFAIL_BF(vk_stencil_to_a5xx(zsa->back.zfail_op));
+   }
+
+   emit_reg(&b, REG_A5XX_RB_ALPHA_CONTROL, 0x0);
+   emit_reg(&b, REG_A5XX_RB_STENCIL_CONTROL, stencil_cntl);
+   emit_reg(&b, REG_A5XX_GRAS_LRZ_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_RB_DEPTH_CNTL, depth_cntl);
+
+   emit_pkt4(&b, REG_A5XX_RB_STENCILREFMASK, 2);
+   emit(&b, A5XX_RB_STENCILREFMASK_STENCILWRITEMASK(zsa->front.write_mask) |
+            A5XX_RB_STENCILREFMASK_STENCILMASK(zsa->front.compare_mask) |
+            A5XX_RB_STENCILREFMASK_STENCILREF(zsa->front.ref));
+   emit(&b, A5XX_RB_STENCILREFMASK_BF_STENCILWRITEMASK(zsa->back.write_mask) |
+            A5XX_RB_STENCILREFMASK_BF_STENCILMASK(zsa->back.compare_mask) |
+            A5XX_RB_STENCILREFMASK_BF_STENCILREF(zsa->back.ref));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_stencil_ref(uint32_t *out, const struct tu_a5xx_hw_zsa *zsa)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt4(&b, REG_A5XX_RB_STENCILREFMASK, 2);
+   emit(&b, A5XX_RB_STENCILREFMASK_STENCILWRITEMASK(zsa->front.write_mask) |
+            A5XX_RB_STENCILREFMASK_STENCILMASK(zsa->front.compare_mask) |
+            A5XX_RB_STENCILREFMASK_STENCILREF(zsa->front.ref));
+   emit(&b, A5XX_RB_STENCILREFMASK_BF_STENCILWRITEMASK(zsa->back.write_mask) |
+            A5XX_RB_STENCILREFMASK_BF_STENCILMASK(zsa->back.compare_mask) |
+            A5XX_RB_STENCILREFMASK_BF_STENCILREF(zsa->back.ref));
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_viewport(uint32_t *out,
+                         float x, float y, float w, float h,
+                         float min_depth, float max_depth,
+                         bool depth_clamp)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const float sx = w * 0.5f;
+   const float sy = h * 0.5f;
+   const float sz = max_depth - min_depth;
+   const float ox = x + sx;
+   const float oy = y + sy;
+   const float oz = min_depth;
+
+   emit_wfi(&b);
+   emit_pkt4(&b, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+   emit(&b, A5XX_GRAS_CL_VPORT_XOFFSET_0(ox));
+   emit(&b, A5XX_GRAS_CL_VPORT_XSCALE_0(sx));
+   emit(&b, A5XX_GRAS_CL_VPORT_YOFFSET_0(oy));
+   emit(&b, A5XX_GRAS_CL_VPORT_YSCALE_0(sy));
+   emit(&b, A5XX_GRAS_CL_VPORT_ZOFFSET_0(oz));
+   emit(&b, A5XX_GRAS_CL_VPORT_ZSCALE_0(sz));
+
+   if (depth_clamp) {
+      emit_pkt4(&b, REG_A5XX_GRAS_CL_VIEWPORT_ZCLAMP_NEAR_0, 2);
+      emit(&b, A5XX_GRAS_CL_VIEWPORT_ZCLAMP_NEAR_0(min_depth));
+      emit(&b, A5XX_GRAS_CL_VIEWPORT_ZCLAMP_FAR_0(max_depth));
+      emit_pkt4(&b, REG_A5XX_RB_VIEWPORT_ZCLAMP_NEAR, 2);
+      emit(&b, A5XX_RB_VIEWPORT_ZCLAMP_NEAR(min_depth));
+      emit(&b, A5XX_RB_VIEWPORT_ZCLAMP_FAR(max_depth));
+   }
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_scissor(uint32_t *out,
+                        int32_t x, int32_t y,
+                        uint32_t w, uint32_t h)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t minx = x > 0 ? (uint32_t)x : 0;
+   const uint32_t miny = y > 0 ? (uint32_t)y : 0;
+   const uint32_t maxx = (w > 0 && (int64_t)x + (int64_t)w > 0) ?
+      (uint32_t)((int64_t)x + (int64_t)w - 1) : 0;
+   const uint32_t maxy = (h > 0 && (int64_t)y + (int64_t)h > 0) ?
+      (uint32_t)((int64_t)y + (int64_t)h - 1) : 0;
+
+   emit_pkt4(&b, REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
+   emit(&b, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(minx) |
+            A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(miny));
+   emit(&b, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(maxx) |
+            A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(maxy));
+
+   emit_pkt4(&b, REG_A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0, 2);
+   emit(&b, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(minx) |
+            A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(miny));
+   emit(&b, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(maxx) |
+            A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(maxy));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_const_direct(uint32_t *out,
+                             bool is_fs,
+                             uint32_t regid,
+                             uint32_t dwords,
+                             const uint32_t *data)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a4xx_state_block sb = is_fs ? SB4_FS_SHADER : SB4_VS_SHADER;
+   emit_wfi(&b);
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + dwords);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(dwords / 4));
+   emit(&b, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+            CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < dwords; i++)
+      emit(&b, data[i]);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_const_ptrs(uint32_t *out,
+                           bool is_fs,
+                           uint32_t regid,
+                           uint32_t num,
+                           const uint64_t *iovas)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a4xx_state_block sb = is_fs ? SB4_FS_SHADER : SB4_VS_SHADER;
+   const uint32_t anum = align(num, 2);
+   emit_wfi(&b);
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2 * anum);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(anum / 2));
+   emit(&b, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+            CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < num; i++) {
+      if (iovas[i]) {
+         emit_qw(&b, iovas[i]);
+      } else {
+         emit(&b, 0xbad00000 | (i << 16));
+         emit(&b, 0xbad00000 | (i << 16));
+      }
+   }
+   for (uint32_t i = num; i < anum; i++) {
+      emit(&b, 0xffffffff);
+      emit(&b, 0xffffffff);
+   }
+   return (uint32_t)(b.cur - b.start);
+}
+
+void
+tu_a5xx_hw_pack_sampler(struct tu_a5xx_hw_sampler *out,
+                        const struct tu_a5xx_hw_sampler_desc *d)
+{
+   memset(out, 0, sizeof(*out));
+   unsigned aniso = d->aniso_enable ? util_last_bit(MIN2((unsigned)d->max_aniso >> 1, 8u)) : 0;
+   bool miplinear = (d->mip_mode == 1);
+
+   out->texsamp[0] =
+      COND(miplinear, A5XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
+      A5XX_TEX_SAMP_0_XY_MAG(vk_filter_to_a5xx(d->mag_filter, aniso != 0)) |
+      A5XX_TEX_SAMP_0_XY_MIN(vk_filter_to_a5xx(d->min_filter, aniso != 0)) |
+      A5XX_TEX_SAMP_0_ANISO(aniso) |
+      A5XX_TEX_SAMP_0_WRAP_S(vk_addr_to_a5xx(d->addr_u, &out->needs_border)) |
+      A5XX_TEX_SAMP_0_WRAP_T(vk_addr_to_a5xx(d->addr_v, &out->needs_border)) |
+      A5XX_TEX_SAMP_0_WRAP_R(vk_addr_to_a5xx(d->addr_w, &out->needs_border)) |
+      A5XX_TEX_SAMP_0_LOD_BIAS(d->mip_lod_bias);
+
+   out->texsamp[1] =
+      COND(d->unnorm_coords, A5XX_TEX_SAMP_1_UNNORM_COORDS) |
+      A5XX_TEX_SAMP_1_MIN_LOD(d->min_lod) |
+      A5XX_TEX_SAMP_1_MAX_LOD(d->max_lod);
+   if (d->compare_enable)
+      out->texsamp[1] |= A5XX_TEX_SAMP_1_COMPARE_FUNC(vk_cmp_to_a5xx(d->compare_op));
+
+   /* VkBorderColor enum: 0/1 transparent black, 2/3 opaque black, 4/5 opaque white */
+   switch (d->border_color) {
+   case 2: out->border_f[3] = 1.0f; break;
+   case 3: out->border_u[3] = 1; out->border_is_int = true; break;
+   case 4:
+      out->border_f[0] = out->border_f[1] = out->border_f[2] = out->border_f[3] = 1.0f;
+      break;
+   case 5:
+      out->border_u[0] = out->border_u[1] = out->border_u[2] = out->border_u[3] = 1;
+      out->border_is_int = true;
+      break;
+   case 1: out->border_is_int = true; break;
+   default: break;
+   }
+}
+
+bool
+tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
+                         enum pipe_format pfmt,
+                         uint32_t tile_mode_u32,
+                         uint32_t tex_type,
+                         uint32_t width,
+                         uint32_t height,
+                         uint32_t depth_or_layers,
+                         uint32_t pitch,
+                         uint32_t pitchalign,
+                         uint32_t layer_size,
+                         uint32_t min_layer_size,
+                         uint32_t mip_levels,
+                         uint64_t iova,
+                         const unsigned char swiz[4])
+{
+   memset(out, 0, sizeof(*out));
+   const enum a5xx_tex_fmt fmt = a5xx_pipe2tex(pfmt);
+   if (fmt == TFMT5_NONE)
+      return false;
+
+   const struct util_format_description *desc = util_format_description(pfmt);
+   unsigned char rswiz[4];
+   util_format_compose_swizzles(desc->swizzle, swiz, rswiz);
+
+   enum a5xx_tex_type ttype = A5XX_TEX_2D;
+   switch (tex_type) {
+   case 0: ttype = A5XX_TEX_1D; break;
+   case 1: ttype = A5XX_TEX_2D; break;
+   case 2: ttype = A5XX_TEX_3D; break;
+   case 3: ttype = A5XX_TEX_CUBE; break;
+   default: ttype = A5XX_TEX_2D; break;
+   }
+
+   out->texconst[0] =
+      A5XX_TEX_CONST_0_TILE_MODE((enum a5xx_tile_mode)tile_mode_u32) |
+      A5XX_TEX_CONST_0_FMT(fmt) |
+      A5XX_TEX_CONST_0_SAMPLES(MSAA_ONE) |
+      A5XX_TEX_CONST_0_SWIZ_X(swiz_to_a5xx(rswiz[0])) |
+      A5XX_TEX_CONST_0_SWIZ_Y(swiz_to_a5xx(rswiz[1])) |
+      A5XX_TEX_CONST_0_SWIZ_Z(swiz_to_a5xx(rswiz[2])) |
+      A5XX_TEX_CONST_0_SWIZ_W(swiz_to_a5xx(rswiz[3])) |
+      A5XX_TEX_CONST_0_MIPLVLS(mip_levels > 0 ? mip_levels - 1 : 0) |
+      COND(util_format_is_srgb(pfmt), A5XX_TEX_CONST_0_SRGB);
+
+   out->texconst[1] = A5XX_TEX_CONST_1_WIDTH(width) |
+                      A5XX_TEX_CONST_1_HEIGHT(height);
+   out->texconst[2] = A5XX_TEX_CONST_2_PITCHALIGN(pitchalign >= 6 ? pitchalign - 6 : 0) |
+                      A5XX_TEX_CONST_2_PITCH(pitch) |
+                      A5XX_TEX_CONST_2_TYPE(ttype);
+   if (tex_type == 2) {
+      out->texconst[3] = A5XX_TEX_CONST_3_MIN_LAYERSZ(min_layer_size) |
+                         A5XX_TEX_CONST_3_ARRAY_PITCH(layer_size);
+   } else {
+      out->texconst[3] = A5XX_TEX_CONST_3_ARRAY_PITCH(layer_size);
+   }
+   out->texconst[4] = (uint32_t)iova;
+   out->texconst[5] = (uint32_t)(iova >> 32) |
+                      A5XX_TEX_CONST_5_DEPTH(depth_or_layers);
+   out->iova = iova;
+   return true;
+}
+
+void
+tu_a5xx_hw_pack_border_color(void *dst128,
+                             const struct tu_a5xx_hw_sampler *s)
+{
+   struct PACKED bcolor_entry {
+      uint32_t fp32[4];
+      uint16_t ui16[4];
+      int16_t si16[4];
+      uint16_t fp16[4];
+      uint16_t rgb565;
+      uint16_t rgb5a1;
+      uint16_t rgba4;
+      uint8_t __pad0[2];
+      uint8_t ui8[4];
+      int8_t si8[4];
+      uint32_t rgb10a2;
+      uint32_t z24;
+      uint16_t srgb[4];
+      uint8_t __pad1[56];
+   } *e = (struct bcolor_entry *)dst128;
+
+   STATIC_ASSERT(sizeof(*e) == A5XX_BORDER_COLOR_ENTRY_BYTES);
+   memset(e, 0, sizeof(*e));
+   for (int c = 0; c < 4; c++) {
+      if (s->border_is_int) {
+         e->fp32[c] = s->border_u[c];
+         e->fp16[c] = (uint16_t)s->border_u[c];
+         e->ui16[c] = (uint16_t)s->border_u[c];
+         e->ui8[c] = (uint8_t)s->border_u[c];
+      } else {
+         float f = s->border_f[c];
+         float f_u = CLAMP(f, 0.f, 1.f);
+         float f_s = CLAMP(f, -1.f, 1.f);
+         e->fp32[c] = fui(f);
+         e->fp16[c] = _mesa_float_to_half(f);
+         e->srgb[c] = _mesa_float_to_half(f_u);
+         e->ui16[c] = (uint16_t)(f_u * 0xffff);
+         e->si16[c] = (int16_t)(f_s * 0x7fff);
+         e->ui8[c] = (uint8_t)(f_u * 0xff);
+         e->si8[c] = (int8_t)(f_s * 0x7f);
+         if (c == 0) e->z24 = (uint32_t)(f_u * 0xffffff);
+      }
+   }
+}
+
+uint32_t
+tu_a5xx_hw_emit_tex_state(uint32_t *out,
+                          bool is_fs,
+                          uint32_t num_samplers,
+                          const struct tu_a5xx_hw_sampler *samplers,
+                          uint32_t bcolor_offset,
+                          uint32_t num_textures,
+                          const struct tu_a5xx_hw_tex_view *textures)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a4xx_state_block sb = is_fs ? SB4_FS_TEX : SB4_VS_TEX;
+
+   if (num_samplers > 0) {
+      emit_pkt7(&b, CP_LOAD_STATE4, 3 + 4 * num_samplers);
+      emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+               CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+               CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+               CP_LOAD_STATE4_0_NUM_UNIT(num_samplers));
+      emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) |
+               CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+      for (uint32_t i = 0; i < num_samplers; i++) {
+         emit(&b, samplers[i].texsamp[0]);
+         emit(&b, samplers[i].texsamp[1]);
+         emit(&b, samplers[i].texsamp[2] |
+                  A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor_offset + i));
+         emit(&b, samplers[i].texsamp[3]);
+      }
+   }
+
+   if (num_textures > 0) {
+      emit_pkt7(&b, CP_LOAD_STATE4, 3 + 12 * num_textures);
+      emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+               CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+               CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+               CP_LOAD_STATE4_0_NUM_UNIT(num_textures));
+      emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+               CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+      for (uint32_t i = 0; i < num_textures; i++) {
+         for (int k = 0; k < 12; k++)
+            emit(&b, textures[i].texconst[k]);
+      }
+   }
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_tex_counts(uint32_t *out, uint32_t vs_count, uint32_t fs_count)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_reg(&b, REG_A5XX_TPL1_VS_TEX_COUNT, vs_count);
+   emit_reg(&b, REG_A5XX_TPL1_FS_TEX_COUNT, fs_count);
+   emit_reg(&b, REG_A5XX_TPL1_CS_TEX_COUNT, 0);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_border_color_base(uint32_t *out, uint64_t iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt4(&b, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR, 2);
+   emit_qw(&b, iova);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_draw(uint32_t *out,
+                     uint32_t vk_topology,
+                     bool indexed,
+                     uint32_t index_size,
+                     uint64_t index_iova,
+                     uint32_t max_indices,
+                     uint32_t count,
+                     uint32_t instance_count,
+                     int32_t vertex_offset,
+                     uint32_t first_instance,
+                     uint32_t restart_index)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum pc_di_primtype prim = vk_topo_to_a5xx(vk_topology);
+   const enum a4xx_index_size idx_type =
+      (index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT;
+   const enum pc_di_src_sel src_sel =
+      indexed ? DI_SRC_SEL_DMA : DI_SRC_SEL_AUTO_INDEX;
+
+   emit_pkt4(&b, REG_A5XX_VFD_INDEX_OFFSET, 2);
+   emit(&b, (uint32_t)vertex_offset);
+   emit(&b, first_instance);
+
+   emit_reg(&b, REG_A5XX_PC_RESTART_INDEX, restart_index);
+
+   emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+   emit(&b, 0x1);
+
+   emit_pkt7(&b, CP_DRAW_INDX_OFFSET, indexed ? 7 : 3);
+   emit(&b, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
+            CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(src_sel) |
+            CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(idx_type) |
+            CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY));
+   emit(&b, instance_count);
+   emit(&b, count);
+   if (indexed) {
+      emit(&b, 0x0);
+      emit_qw(&b, index_iova);
+      emit(&b, max_indices);
+   }
+
    return (uint32_t)(b.cur - b.start);
 }

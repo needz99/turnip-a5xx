@@ -8,6 +8,7 @@
 
 #include "tu_common.h"
 
+struct tu_cmd_buffer;
 struct tu_device;
 struct tu_image;
 struct tu_image_view;
@@ -36,6 +37,10 @@ bool tu_a5xx_trace_record_ts(struct u_trace *ut,
                              uint32_t);
 
 void tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt);
+void tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt);
+
+void tu_a5xx_cmd_reset_pipeline_state(struct tu_cmd_buffer *cmd);
+void tu_a5xx_device_finish_pipeline(struct tu_device *device);
 
 VkResult tu_a5xx_image_init(struct tu_device *device,
                             struct tu_image *image,

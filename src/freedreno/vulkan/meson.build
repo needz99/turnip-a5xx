@@ -36,6 +36,7 @@ libtu_files = files(
   'tu_a5xx.cc',
   'tu_a5xx_cmd.cc',
   'tu_a5xx_hw.c',
+  'tu_a5xx_pipeline.cc',
   'tu_acceleration_structure.cc',
   'tu_autotune.cc',
   'tu_buffer.cc',

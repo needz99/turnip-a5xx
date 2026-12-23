@@ -262,6 +262,7 @@ a5xx_emit_rp_clears(struct tu_cmd_buffer *cmd, uint32_t subpass_idx)
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
    const VkRect2D *ra = &cmd->state.render_areas[0];
 
+   bool cleared = false;
    for (uint32_t i = 0; i < subpass->color_count; i++) {
       const uint32_t att_idx = subpass->color_attachments[i].attachment;
       if (att_idx == VK_ATTACHMENT_UNUSED)
@@ -276,21 +277,36 @@ a5xx_emit_rp_clears(struct tu_cmd_buffer *cmd, uint32_t subpass_idx)
                             iview->vk.base_mip_level,
                             iview->vk.base_array_layer,
                             ra, &cmd->state.clear_values[att_idx].color);
+      cleared = true;
    }
 
    if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
       const uint32_t att_idx = subpass->depth_stencil_attachment.attachment;
       const struct tu_render_pass_attachment *att = &pass->attachments[att_idx];
-      if (att->first_subpass_idx == subpass_idx &&
-          (att->clear_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
+      if (att->first_subpass_idx == subpass_idx && att->clear_mask) {
          const struct tu_image_view *iview = fb->attachments[att_idx];
-         a5xx_clear_ds_rect(cmd, iview->image, iview->vk.format,
-                            iview->vk.base_mip_level,
-                            iview->vk.base_array_layer,
-                            att->clear_mask, ra,
-                            &cmd->state.clear_values[att_idx].depthStencil);
+         VkImageAspectFlags aspects = 0;
+         if (iview->vk.format == VK_FORMAT_S8_UINT) {
+            aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+         } else if (att->clear_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            aspects = att->clear_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+         } else if (att->clear_mask & VK_IMAGE_ASPECT_COLOR_BIT) {
+            /* Turnip encodes depth-only attachment clear as COLOR_BIT in tu_pass.cc. */
+            aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
+         if (aspects) {
+            a5xx_clear_ds_rect(cmd, iview->image, iview->vk.format,
+                               iview->vk.base_mip_level,
+                               iview->vk.base_array_layer,
+                               aspects, ra,
+                               &cmd->state.clear_values[att_idx].depthStencil);
+            cleared = true;
+         }
       }
    }
+
+   if (cleared)
+      a5xx_flush_all(cmd);
 }
 
 /* ---- Image & View init ---- */
@@ -385,6 +401,7 @@ tu_a5xx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    memset(&cmd->state, 0, sizeof(cmd->state));
+   tu_a5xx_cmd_reset_pipeline_state(cmd);
    cmd->usage_flags = pBeginInfo->flags;
 
    tu_cs_begin(&cmd->cs);
@@ -653,6 +670,8 @@ tu_a5xx_CmdClearAttachments(VkCommandBuffer commandBuffer,
          }
       }
    }
+   if (attachmentCount > 0 && rectCount > 0)
+      a5xx_flush_all(cmd);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -899,9 +918,19 @@ tu_a5xx_CmdCopyImage(VkCommandBuffer commandBuffer,
    }
 }
 
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   if (device)
+      tu_a5xx_device_finish_pipeline(device);
+   tu_DestroyDevice(_device, pAllocator);
+}
+
 void
 tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt)
 {
+   dt->DestroyDevice = tu_a5xx_DestroyDevice;
    dt->BeginCommandBuffer = tu_a5xx_BeginCommandBuffer;
    dt->EndCommandBuffer = tu_a5xx_EndCommandBuffer;
    dt->CmdPipelineBarrier = tu_a5xx_CmdPipelineBarrier;
@@ -931,4 +960,5 @@ tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdCopyBufferToImage = tu_a5xx_CmdCopyBufferToImage;
    dt->CmdCopyBufferToImage2 = tu_a5xx_CmdCopyBufferToImage2;
    dt->CmdCopyBufferToImage2KHR = tu_a5xx_CmdCopyBufferToImage2;
+   tu_a5xx_install_pipeline_entrypoints(dt);
 }

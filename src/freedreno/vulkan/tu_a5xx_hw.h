@@ -24,6 +24,213 @@ extern "C" {
 #define A5XX_MAX_BLIT2D_COPY_DWORDS    64
 #define A5XX_MAX_FLUSH_DWORDS          32
 #define A5XX_MEM2MEM_DWORDS_PER_WORD    6
+#define A5XX_MAX_MRT_DWORDS           128
+#define A5XX_MAX_ZS_DWORDS             64
+#define A5XX_MAX_WINDOW_DWORDS         64
+#define A5XX_MAX_PROGRAM_DWORDS       384
+#define A5XX_MAX_RAST_DWORDS           64
+#define A5XX_MAX_BLEND_DWORDS          64
+#define A5XX_MAX_ZSA_DWORDS            64
+#define A5XX_MAX_VPORT_DWORDS          32
+#define A5XX_MAX_SCISSOR_DWORDS        32
+#define A5XX_MAX_DRAW_DWORDS           32
+#define A5XX_MAX_VTX_ATTRS             16
+#define A5XX_BORDER_COLOR_ENTRY_BYTES 128
+
+/* Must match enum a3xx_msaa_samples / adreno_compare_func / etc. via helpers. */
+struct tu_a5xx_hw_mrt {
+   bool valid;
+   enum pipe_format format;
+   uint32_t tile_mode;
+   uint32_t stride;
+   uint32_t layer_stride;
+   uint64_t iova;
+};
+
+struct tu_a5xx_hw_zs {
+   bool valid;
+   enum pipe_format format;
+   uint32_t stride;
+   uint32_t layer_stride;
+   uint64_t iova;
+};
+
+struct tu_a5xx_hw_var {
+   uint8_t slot;
+   uint8_t regid;
+   uint8_t compmask;
+   uint8_t loc;
+};
+
+struct tu_a5xx_hw_stage_vs {
+   uint64_t iova;
+   uint64_t pvtmem_iova;
+   uint32_t pvtmem_per_fiber;
+   uint32_t pvtmem_per_sp;
+   uint32_t instrlen;
+   uint32_t constlen; /* vec4 units (already /4 of ir3 constlen) */
+   uint32_t max_reg;
+   uint32_t max_half_reg;
+   uint32_t branchstack;
+   bool need_pixlod;
+   bool has_ssbo;
+   bool writes_psize;
+   uint8_t clip_mask;
+   uint8_t cull_mask;
+   uint32_t vertex_regid;
+   uint32_t instance_regid;
+};
+
+struct tu_a5xx_hw_stage_fs {
+   uint64_t iova;
+   uint64_t pvtmem_iova;
+   uint32_t pvtmem_per_fiber;
+   uint32_t pvtmem_per_sp;
+   uint32_t instrlen;
+   uint32_t constlen; /* vec4 units (already /4 of ir3 constlen) */
+   uint32_t max_reg;
+   uint32_t max_half_reg;
+   uint32_t branchstack;
+   bool double_threadsize;
+   bool need_pixlod;
+   bool has_ssbo;
+   bool total_in_gt0;
+   bool writes_pos;
+   bool writes_smask;
+   bool no_earlyz;
+   bool has_kill;
+   bool frag_face;
+   bool sample_shading;
+   bool dual_src_blend;
+   uint32_t fragcoord_compmask;
+   uint32_t color_regid[8];
+   uint32_t posz_regid;
+   uint32_t smask_regid;
+   uint32_t face_regid;
+   uint32_t coord_regid;
+   uint32_t samp_id_regid;
+   uint32_t samp_mask_regid;
+   uint32_t ij_regid[7]; /* IJ_PERSP_PIXEL .. IJ_PERSP_CENTER_RHW */
+   uint32_t vinterp[8];
+   uint32_t vpsrepl[8];
+};
+
+struct tu_a5xx_hw_prog {
+   struct tu_a5xx_hw_stage_vs vs;
+   struct tu_a5xx_hw_stage_fs fs;
+   uint32_t varmask[4];
+   uint32_t max_loc;
+   uint32_t pos_loc;
+   uint32_t psize_loc;
+   uint32_t clip0_loc;
+   uint32_t clip1_loc;
+   uint32_t var_cnt;
+   struct tu_a5xx_hw_var var[32];
+   uint32_t nr_cbufs;
+   bool rasterizer_discard;
+   bool provoking_last;
+};
+
+struct tu_a5xx_hw_vtx_attr {
+   uint64_t iova;
+   uint32_t size;
+   uint32_t stride;
+   enum pipe_format format;
+   uint32_t divisor;
+   uint32_t compmask;
+   uint32_t regid;
+};
+
+struct tu_a5xx_hw_rast {
+   uint32_t fill_front; /* 0=fill, 1=line, 2=point (VkPolygonMode) */
+   uint32_t fill_back;
+   bool cull_front;
+   bool cull_back;
+   bool front_ccw;
+   bool depth_clamp;
+   bool depth_bias_enable;
+   float depth_bias_constant;
+   float depth_bias_clamp;
+   float depth_bias_slope;
+   float line_width;
+   bool clip_halfz;
+   bool provoking_last;
+   bool rasterizer_discard;
+};
+
+struct tu_a5xx_hw_rt_blend {
+   bool blend_enable;
+   uint32_t rgb_src;   /* VkBlendFactor */
+   uint32_t rgb_dst;
+   uint32_t rgb_op;    /* VkBlendOp */
+   uint32_t alpha_src;
+   uint32_t alpha_dst;
+   uint32_t alpha_op;
+   uint32_t write_mask; /* VkColorComponentFlags */
+};
+
+struct tu_a5xx_hw_blend {
+   bool logic_op_enable;
+   uint32_t logic_op; /* VkLogicOp */
+   bool alpha_to_coverage;
+   bool alpha_to_one;
+   uint32_t sample_mask;
+   uint32_t rt_count;
+   struct tu_a5xx_hw_rt_blend rt[8];
+};
+
+struct tu_a5xx_hw_stencil_op {
+   uint32_t func;     /* VkCompareOp */
+   uint32_t fail_op;  /* VkStencilOp */
+   uint32_t pass_op;
+   uint32_t zfail_op;
+   uint32_t compare_mask;
+   uint32_t write_mask;
+   uint32_t ref;
+};
+
+struct tu_a5xx_hw_zsa {
+   bool depth_test;
+   bool depth_write;
+   uint32_t depth_func; /* VkCompareOp */
+   bool depth_clamp;
+   bool stencil_test;
+   struct tu_a5xx_hw_stencil_op front;
+   struct tu_a5xx_hw_stencil_op back;
+   bool frag_writes_z;
+   bool fragcoord_used;
+};
+
+struct tu_a5xx_hw_sampler_desc {
+   uint32_t mag_filter; /* VkFilter */
+   uint32_t min_filter;
+   uint32_t mip_mode;   /* VkSamplerMipmapMode */
+   uint32_t addr_u;     /* VkSamplerAddressMode */
+   uint32_t addr_v;
+   uint32_t addr_w;
+   float mip_lod_bias;
+   float min_lod;
+   float max_lod;
+   bool aniso_enable;
+   float max_aniso;
+   bool compare_enable;
+   uint32_t compare_op; /* VkCompareOp */
+   bool unnorm_coords;
+   uint32_t border_color; /* VkBorderColor */
+};
+
+struct tu_a5xx_hw_sampler {
+   uint32_t texsamp[4];
+   bool needs_border;
+   float border_f[4];
+   uint32_t border_u[4];
+   bool border_is_int;
+};
+
+struct tu_a5xx_hw_tex_view {
+   uint32_t texconst[12];
+   uint64_t iova;
+};
 
 uint32_t tu_a5xx_hw_emit_restore(uint32_t *out,
                                  uint32_t gpu_id,
@@ -57,7 +264,6 @@ uint32_t tu_a5xx_hw_clear_ds_rect(uint32_t *out,
                                   uint64_t ts_iova);
 
 uint32_t tu_a5xx_hw_blit2d_setup(uint32_t *out);
-
 bool tu_a5xx_hw_can_blit2d_cpp(uint32_t cpp);
 bool tu_a5xx_hw_can_copy_format(enum pipe_format pfmt);
 
@@ -86,6 +292,112 @@ uint32_t tu_a5xx_hw_mem_to_mem(uint32_t *out,
                                uint32_t dwords);
 
 uint32_t tu_a5xx_hw_wfi(uint32_t *out);
+
+/* Graphics pipeline & draw emitters (Milestone 3). */
+uint32_t tu_a5xx_hw_emit_window(uint32_t *out,
+                                uint32_t x1, uint32_t y1,
+                                uint32_t x2, uint32_t y2,
+                                bool for_draw);
+
+uint32_t tu_a5xx_hw_emit_mrt(uint32_t *out,
+                             uint32_t nr_bufs,
+                             const struct tu_a5xx_hw_mrt *bufs,
+                             bool dual_src_blend);
+
+uint32_t tu_a5xx_hw_emit_zs(uint32_t *out, const struct tu_a5xx_hw_zs *zs);
+
+uint32_t tu_a5xx_hw_emit_program(uint32_t *out,
+                                 const struct tu_a5xx_hw_prog *prog);
+
+uint32_t tu_a5xx_hw_emit_vtx_bufs(uint32_t *out,
+                                  uint32_t count,
+                                  const struct tu_a5xx_hw_vtx_attr *attrs);
+
+uint32_t tu_a5xx_hw_emit_rast(uint32_t *out,
+                              const struct tu_a5xx_hw_rast *rast,
+                              uint32_t max_loc,
+                              bool prim_restart);
+
+uint32_t tu_a5xx_hw_emit_blend(uint32_t *out,
+                               const struct tu_a5xx_hw_blend *blend,
+                               const enum pipe_format *rt_fmts);
+
+uint32_t tu_a5xx_hw_emit_blend_color(uint32_t *out, const float color[4]);
+
+uint32_t tu_a5xx_hw_emit_zsa(uint32_t *out,
+                             const struct tu_a5xx_hw_zsa *zsa,
+                             bool color0_is_int);
+
+uint32_t tu_a5xx_hw_emit_stencil_ref(uint32_t *out,
+                                     const struct tu_a5xx_hw_zsa *zsa);
+
+uint32_t tu_a5xx_hw_emit_viewport(uint32_t *out,
+                                  float x, float y, float w, float h,
+                                  float min_depth, float max_depth,
+                                  bool depth_clamp);
+
+uint32_t tu_a5xx_hw_emit_scissor(uint32_t *out,
+                                 int32_t x, int32_t y,
+                                 uint32_t w, uint32_t h);
+
+uint32_t tu_a5xx_hw_emit_const_direct(uint32_t *out,
+                                      bool is_fs,
+                                      uint32_t regid,
+                                      uint32_t dwords,
+                                      const uint32_t *data);
+
+uint32_t tu_a5xx_hw_emit_const_ptrs(uint32_t *out,
+                                    bool is_fs,
+                                    uint32_t regid,
+                                    uint32_t num,
+                                    const uint64_t *iovas);
+
+void tu_a5xx_hw_pack_sampler(struct tu_a5xx_hw_sampler *out,
+                             const struct tu_a5xx_hw_sampler_desc *desc);
+
+bool tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
+                              enum pipe_format pfmt,
+                              uint32_t tile_mode,
+                              uint32_t tex_type, /* 0=1d,1=2d,2=3d,3=cube */
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t depth_or_layers,
+                              uint32_t pitch,
+                              uint32_t pitchalign,
+                              uint32_t layer_size,
+                              uint32_t min_layer_size,
+                              uint32_t mip_levels,
+                              uint64_t iova,
+                              const unsigned char swiz[4]);
+
+void tu_a5xx_hw_pack_border_color(void *dst128,
+                                  const struct tu_a5xx_hw_sampler *samp);
+
+uint32_t tu_a5xx_hw_emit_tex_state(uint32_t *out,
+                                   bool is_fs,
+                                   uint32_t num_samplers,
+                                   const struct tu_a5xx_hw_sampler *samplers,
+                                   uint32_t bcolor_offset,
+                                   uint32_t num_textures,
+                                   const struct tu_a5xx_hw_tex_view *textures);
+
+uint32_t tu_a5xx_hw_emit_tex_counts(uint32_t *out,
+                                    uint32_t vs_count,
+                                    uint32_t fs_count);
+
+uint32_t tu_a5xx_hw_emit_border_color_base(uint32_t *out, uint64_t iova);
+
+uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
+                              uint32_t vk_topology, /* VkPrimitiveTopology */
+                              bool indexed,
+                              uint32_t index_size, /* 2 or 4 */
+                              uint64_t index_iova,
+                              uint32_t max_indices,
+                              uint32_t count,
+                              uint32_t instance_count,
+                              int32_t vertex_offset,
+                              uint32_t first_instance,
+                              uint32_t restart_index);
 
 #ifdef __cplusplus
 }
