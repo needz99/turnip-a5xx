@@ -42,6 +42,11 @@ void tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt);
 void tu_a5xx_cmd_reset_pipeline_state(struct tu_cmd_buffer *cmd);
 void tu_a5xx_device_finish_pipeline(struct tu_device *device);
 
+bool tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd);
+void tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd);
+void tu_a5xx_rp_end(struct tu_cmd_buffer *cmd);
+void tu_a5xx_emit_rp_clears_bypass(struct tu_cmd_buffer *cmd, uint32_t subpass_idx);
+
 VkResult tu_a5xx_image_init(struct tu_device *device,
                             struct tu_image *image,
                             const VkImageCreateInfo *pCreateInfo,

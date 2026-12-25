@@ -697,28 +697,12 @@ tu_a5xx_hw_emit_flush_all(uint32_t *out, uint64_t ts_iova)
    return (uint32_t)(b.cur - b.start);
 }
 
-uint32_t
-tu_a5xx_hw_clear_color_rect(uint32_t *out,
-                            enum pipe_format pfmt,
-                            uint32_t tile_mode_u32,
-                            uint64_t addr,
-                            uint32_t stride,
-                            uint32_t layer_stride,
-                            uint32_t x1, uint32_t y1,
-                            uint32_t x2, uint32_t y2,
-                            const uint32_t color_u32[4],
-                            uint64_t ts_iova)
+static void
+a5xx_pack_clear_color(enum pipe_format pfmt,
+                      enum a3xx_color_swap swap,
+                      const uint32_t color_u32[4],
+                      union util_color *uc)
 {
-   const enum a5xx_color_fmt fmt = a5xx_pipe2color(pfmt);
-   if (fmt == RB5_NONE)
-      return 0;
-
-   const enum a5xx_tile_mode tile_mode = (enum a5xx_tile_mode)tile_mode_u32;
-   const enum a3xx_color_swap swap = tile_mode ? WZYX : a5xx_pipe2swap(pfmt);
-   const bool srgb = util_format_is_srgb(pfmt);
-   const bool sint = util_format_is_pure_sint(pfmt);
-   const bool is_uint = util_format_is_pure_uint(pfmt);
-
    union pipe_color_union swapped;
    switch (swap) {
    case WZYX:
@@ -747,8 +731,34 @@ tu_a5xx_hw_clear_color_rect(uint32_t *out,
       break;
    }
 
-   union util_color uc = {0};
-   util_pack_color_union(pfmt, &uc, &swapped);
+   memset(uc, 0, sizeof(*uc));
+   util_pack_color_union(pfmt, uc, &swapped);
+}
+
+uint32_t
+tu_a5xx_hw_clear_color_rect(uint32_t *out,
+                            enum pipe_format pfmt,
+                            uint32_t tile_mode_u32,
+                            uint64_t addr,
+                            uint32_t stride,
+                            uint32_t layer_stride,
+                            uint32_t x1, uint32_t y1,
+                            uint32_t x2, uint32_t y2,
+                            const uint32_t color_u32[4],
+                            uint64_t ts_iova)
+{
+   const enum a5xx_color_fmt fmt = a5xx_pipe2color(pfmt);
+   if (fmt == RB5_NONE)
+      return 0;
+
+   const enum a5xx_tile_mode tile_mode = (enum a5xx_tile_mode)tile_mode_u32;
+   const enum a3xx_color_swap swap = tile_mode ? WZYX : a5xx_pipe2swap(pfmt);
+   const bool srgb = util_format_is_srgb(pfmt);
+   const bool sint = util_format_is_pure_sint(pfmt);
+   const bool is_uint = util_format_is_pure_uint(pfmt);
+
+   union util_color uc;
+   a5xx_pack_clear_color(pfmt, swap, color_u32, &uc);
 
    struct a5xx_buf b = { .start = out, .cur = out };
    emit_bypass_window_impl(&b, x1, y1, x2, y2, false);
@@ -1185,18 +1195,18 @@ tu_a5xx_hw_emit_window(uint32_t *out,
    return (uint32_t)(b.cur - b.start);
 }
 
-uint32_t
-tu_a5xx_hw_emit_mrt(uint32_t *out,
-                    uint32_t nr_bufs,
-                    const struct tu_a5xx_hw_mrt *bufs,
-                    bool dual_src_blend)
+static void
+emit_mrt_impl(struct a5xx_buf *b,
+              uint32_t nr_bufs,
+              const struct tu_a5xx_hw_mrt *bufs,
+              bool dual_src_blend,
+              const struct tu_a5xx_hw_gmem_layout *gmem)
 {
-   struct a5xx_buf b = { .start = out, .cur = out };
    uint8_t mrt_comp[8] = {0};
 
    for (uint32_t i = 0; i < 8; i++) {
       enum a5xx_color_fmt fmt = 0;
-      enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
+      enum a5xx_tile_mode tile_mode = gmem ? TILE5_2 : TILE5_LINEAR;
       enum a3xx_color_swap swap = WZYX;
       bool srgb = false, sint = false, is_uint = false;
       uint32_t stride = 0, size = 0;
@@ -1204,43 +1214,52 @@ tu_a5xx_hw_emit_mrt(uint32_t *out,
 
       if (i < nr_bufs && bufs[i].valid) {
          fmt = a5xx_pipe2color(bufs[i].format);
-         tile_mode = (enum a5xx_tile_mode)bufs[i].tile_mode;
-         swap = tile_mode ? WZYX : a5xx_pipe2swap(bufs[i].format);
          srgb = util_format_is_srgb(bufs[i].format);
          sint = util_format_is_pure_sint(bufs[i].format);
          is_uint = util_format_is_pure_uint(bufs[i].format);
-         stride = bufs[i].stride;
-         size = bufs[i].layer_stride;
-         addr = bufs[i].iova;
+         if (gmem) {
+            tile_mode = TILE5_2;
+            swap = bufs[i].tile_mode ? WZYX : a5xx_pipe2swap(bufs[i].format);
+            stride = gmem->bin_w * gmem->cbuf_cpp[i];
+            size = stride * gmem->bin_h;
+            addr = gmem->cbuf_base[i];
+         } else {
+            tile_mode = (enum a5xx_tile_mode)bufs[i].tile_mode;
+            swap = tile_mode ? WZYX : a5xx_pipe2swap(bufs[i].format);
+            stride = bufs[i].stride;
+            size = bufs[i].layer_stride;
+            addr = bufs[i].iova;
+         }
          mrt_comp[i] = 0xf;
       }
 
-      emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(i), 5);
-      emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
-               A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(tile_mode) |
-               A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(swap) |
-               COND(srgb, A5XX_RB_MRT_BUF_INFO_COLOR_SRGB));
-      emit(&b, A5XX_RB_MRT_PITCH(stride));
-      emit(&b, A5XX_RB_MRT_ARRAY_PITCH(size));
-      emit_qw(&b, addr);
+      emit_pkt4(b, REG_A5XX_RB_MRT_BUF_INFO(i), 5);
+      emit(b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
+              A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(tile_mode) |
+              A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(swap) |
+              COND(gmem != NULL, 0x800) |
+              COND(srgb, A5XX_RB_MRT_BUF_INFO_COLOR_SRGB));
+      emit(b, A5XX_RB_MRT_PITCH(stride));
+      emit(b, A5XX_RB_MRT_ARRAY_PITCH(size));
+      emit_qw(b, addr);
 
-      emit_reg(&b, REG_A5XX_SP_FS_MRT_REG(i),
+      emit_reg(b, REG_A5XX_SP_FS_MRT_REG(i),
                A5XX_SP_FS_MRT_REG_COLOR_FORMAT(fmt) |
                COND(sint, A5XX_SP_FS_MRT_REG_COLOR_SINT) |
                COND(is_uint, A5XX_SP_FS_MRT_REG_COLOR_UINT) |
                COND(srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
 
-      emit_pkt4(&b, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
-      emit(&b, 0x0);
-      emit(&b, 0x0);
-      emit(&b, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
-      emit(&b, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
+      emit_pkt4(b, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
+      emit(b, 0x0);
+      emit(b, 0x0);
+      emit(b, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
+      emit(b, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
    }
 
    if (dual_src_blend)
       mrt_comp[1] = 0xf;
 
-   emit_reg(&b, REG_A5XX_RB_RENDER_COMPONENTS,
+   emit_reg(b, REG_A5XX_RB_RENDER_COMPONENTS,
             A5XX_RB_RENDER_COMPONENTS_RT0(mrt_comp[0]) |
             A5XX_RB_RENDER_COMPONENTS_RT1(mrt_comp[1]) |
             A5XX_RB_RENDER_COMPONENTS_RT2(mrt_comp[2]) |
@@ -1249,44 +1268,73 @@ tu_a5xx_hw_emit_mrt(uint32_t *out,
             A5XX_RB_RENDER_COMPONENTS_RT5(mrt_comp[5]) |
             A5XX_RB_RENDER_COMPONENTS_RT6(mrt_comp[6]) |
             A5XX_RB_RENDER_COMPONENTS_RT7(mrt_comp[7]));
+}
 
+uint32_t
+tu_a5xx_hw_emit_mrt(uint32_t *out,
+                    uint32_t nr_bufs,
+                    const struct tu_a5xx_hw_mrt *bufs,
+                    bool dual_src_blend)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_mrt_impl(&b, nr_bufs, bufs, dual_src_blend, NULL);
    return (uint32_t)(b.cur - b.start);
+}
+
+static void
+emit_zs_impl(struct a5xx_buf *b,
+             const struct tu_a5xx_hw_zs *zs,
+             const struct tu_a5xx_hw_gmem_layout *gmem)
+{
+   if (zs && zs->valid) {
+      const enum a5xx_depth_format dfmt = a5xx_pipe2depth(zs->format);
+      uint32_t stride, size;
+      uint64_t addr;
+      if (gmem) {
+         stride = gmem->bin_w * gmem->zsbuf_cpp;
+         size = stride * gmem->bin_h;
+         addr = gmem->zsbuf_base;
+      } else {
+         stride = zs->stride;
+         size = zs->layer_stride;
+         addr = zs->iova;
+      }
+
+      emit_pkt4(b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+      emit(b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+      emit_qw(b, addr);
+      emit(b, A5XX_RB_DEPTH_BUFFER_PITCH(stride));
+      emit(b, A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(size));
+
+      emit_reg(b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
+               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+
+      emit_pkt4(b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+      emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
+
+      emit_pkt4(b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
+      emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
+      emit_pkt4(b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
+      emit(b, 0x0); emit(b, 0x0);
+   } else {
+      emit_pkt4(b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+      emit(b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
+      emit(b, 0x0); emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
+
+      emit_reg(b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
+               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
+
+      emit_pkt4(b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+      emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
+   }
+   emit_reg(b, REG_A5XX_RB_STENCIL_INFO, 0x0);
 }
 
 uint32_t
 tu_a5xx_hw_emit_zs(uint32_t *out, const struct tu_a5xx_hw_zs *zs)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
-   if (zs && zs->valid) {
-      const enum a5xx_depth_format dfmt = a5xx_pipe2depth(zs->format);
-      emit_pkt4(&b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
-      emit(&b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
-      emit_qw(&b, zs->iova);
-      emit(&b, A5XX_RB_DEPTH_BUFFER_PITCH(zs->stride));
-      emit(&b, A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(zs->layer_stride));
-
-      emit_reg(&b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
-               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
-
-      emit_pkt4(&b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
-      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
-
-      emit_pkt4(&b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
-      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
-      emit_pkt4(&b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
-      emit(&b, 0x0); emit(&b, 0x0);
-   } else {
-      emit_pkt4(&b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
-      emit(&b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
-      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
-
-      emit_reg(&b, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
-               A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
-
-      emit_pkt4(&b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
-      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
-   }
-   emit_reg(&b, REG_A5XX_RB_STENCIL_INFO, 0x0);
+   emit_zs_impl(&b, zs, NULL);
    return (uint32_t)(b.cur - b.start);
 }
 
@@ -1318,14 +1366,17 @@ emit_shader_obj(struct a5xx_buf *b, uint16_t reg,
 }
 
 uint32_t
-tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
+tu_a5xx_hw_emit_program_ex(uint32_t *out,
+                           const struct tu_a5xx_hw_prog *prog,
+                           bool binning)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
    const struct tu_a5xx_hw_stage_vs *vs = &prog->vs;
    const struct tu_a5xx_hw_stage_fs *fs = &prog->fs;
 
    uint32_t vs_instrlen = vs->instrlen;
-   uint32_t fs_instrlen = fs->instrlen;
+   uint32_t fs_instrlen = binning ? 0 : fs->instrlen;
+   uint32_t fs_constlen = binning ? 0 : fs->constlen;
    if (vs_instrlen + fs_instrlen > 64) {
       if (fs_instrlen < 64)
          vs_instrlen = 0;
@@ -1340,7 +1391,7 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    const uint32_t vs_instroff = 0;
    const uint32_t fs_instroff = 64 - fs_instrlen;
    const enum a3xx_threadsize fssz =
-      fs->double_threadsize ? FOUR_QUADS : TWO_QUADS;
+      (!binning && fs->double_threadsize) ? FOUR_QUADS : TWO_QUADS;
 
    emit_pkt4(&b, REG_A5XX_HLSQ_VS_CONFIG, 5);
    emit(&b, A5XX_HLSQ_VS_CONFIG_CONSTOBJECTOFFSET(vs_constoff) |
@@ -1349,11 +1400,11 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit(&b, A5XX_HLSQ_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) |
             A5XX_HLSQ_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) |
             A5XX_HLSQ_FS_CONFIG_ENABLED);
-   emit(&b, A5XX_HLSQ_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_HLSQ_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_HLSQ_HS_CONFIG_SHADEROBJOFFSET(fs_instroff));
-   emit(&b, A5XX_HLSQ_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_HLSQ_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_HLSQ_DS_CONFIG_SHADEROBJOFFSET(fs_instroff));
-   emit(&b, A5XX_HLSQ_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_HLSQ_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_HLSQ_GS_CONFIG_SHADEROBJOFFSET(fs_instroff));
 
    emit_reg(&b, REG_A5XX_HLSQ_CS_CONFIG, 0x0);
@@ -1362,7 +1413,7 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit(&b, A5XX_HLSQ_VS_CNTL_INSTRLEN(vs_instrlen) |
             COND(vs->has_ssbo, A5XX_HLSQ_VS_CNTL_SSBO_ENABLE));
    emit(&b, A5XX_HLSQ_FS_CNTL_INSTRLEN(fs_instrlen) |
-            COND(fs->has_ssbo, A5XX_HLSQ_FS_CNTL_SSBO_ENABLE));
+            COND(!binning && fs->has_ssbo, A5XX_HLSQ_FS_CNTL_SSBO_ENABLE));
    emit(&b, 0x0);
    emit(&b, 0x0);
    emit(&b, 0x0);
@@ -1374,11 +1425,11 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit(&b, A5XX_SP_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) |
             A5XX_SP_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) |
             A5XX_SP_FS_CONFIG_ENABLED);
-   emit(&b, A5XX_SP_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_SP_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_SP_HS_CONFIG_SHADEROBJOFFSET(fs_instroff));
-   emit(&b, A5XX_SP_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_SP_DS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_SP_DS_CONFIG_SHADEROBJOFFSET(fs_instroff));
-   emit(&b, A5XX_SP_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs->constlen) |
+   emit(&b, A5XX_SP_GS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) |
             A5XX_SP_GS_CONFIG_SHADEROBJOFFSET(fs_instroff));
 
    emit_reg(&b, REG_A5XX_SP_CS_CONFIG, 0x0);
@@ -1387,7 +1438,7 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit(&b, vs->constlen);
    emit(&b, vs_instrlen);
    emit_pkt4(&b, REG_A5XX_HLSQ_FS_CONSTLEN, 2);
-   emit(&b, fs->constlen);
+   emit(&b, fs_constlen);
    emit(&b, fs_instrlen);
    emit_pkt4(&b, REG_A5XX_HLSQ_HS_CONSTLEN, 2);
    emit(&b, 0); emit(&b, 0);
@@ -1449,81 +1500,111 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
             A5XX_SP_PRIMITIVE_CNTL_VSOUT(prog->var_cnt));
    emit_reg(&b, REG_A5XX_VPC_CNTL_0,
             A5XX_VPC_CNTL_0_STRIDE_IN_VPC(prog->max_loc) |
-            COND(fs->total_in_gt0, A5XX_VPC_CNTL_0_VARYING) |
+            COND(!binning && fs->total_in_gt0, A5XX_VPC_CNTL_0_VARYING) |
             0x10000);
 
    emit_shader_obj(&b, REG_A5XX_SP_FS_OBJ_START,
-                   fs->iova, fs->pvtmem_iova,
-                   fs->pvtmem_per_fiber, fs->pvtmem_per_sp);
+                   fs->iova, binning ? 0 : fs->pvtmem_iova,
+                   binning ? 0 : fs->pvtmem_per_fiber,
+                   binning ? 0 : fs->pvtmem_per_sp);
 
    const uint32_t zwcoord_regid =
-      A5XX_VALIDREG(fs->coord_regid) ? (fs->coord_regid + 2) : A5XX_REGID_EMPTY;
-   const bool need_lin_pix =
-      fs->fragcoord_compmask != 0 || fs->frag_face ||
-      A5XX_VALIDREG(fs->ij_regid[6]) || A5XX_VALIDREG(fs->ij_regid[1]);
+      (!binning && A5XX_VALIDREG(fs->coord_regid)) ? (fs->coord_regid + 2) : A5XX_REGID_EMPTY;
+   const bool need_lin_pix = !binning &&
+      (fs->fragcoord_compmask != 0 || fs->frag_face ||
+       A5XX_VALIDREG(fs->ij_regid[6]) || A5XX_VALIDREG(fs->ij_regid[1]));
 
    emit_pkt4(&b, REG_A5XX_HLSQ_CONTROL_0_REG, 5);
    emit(&b, A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(fssz) |
             A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(TWO_QUADS) |
             0x00000880);
    emit(&b, A5XX_HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD(63));
-   emit(&b, A5XX_HLSQ_CONTROL_2_REG_FACEREGID(fs->face_regid) |
-            A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(fs->samp_id_regid) |
-            A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(fs->samp_mask_regid) |
-            A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(fs->ij_regid[6]));
-   emit(&b, A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(fs->ij_regid[0]) |
-            A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(fs->ij_regid[1]) |
-            A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[2]) |
-            A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(fs->ij_regid[3]));
-   emit(&b, A5XX_HLSQ_CONTROL_4_REG_XYCOORDREGID(fs->coord_regid) |
-            A5XX_HLSQ_CONTROL_4_REG_ZWCOORDREGID(zwcoord_regid) |
-            A5XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(fs->ij_regid[4]) |
-            A5XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(fs->ij_regid[5]));
-
-   emit_reg(&b, REG_A5XX_SP_FS_CTRL_REG0,
-            COND(fs->total_in_gt0, A5XX_SP_FS_CTRL_REG0_VARYING) |
-            0x40002 |
-            COND(fs_instrlen != 0, A5XX_SP_FS_CTRL_REG0_BUFFER) |
-            A5XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
-            A5XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fs->max_half_reg + 1) |
-            A5XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fs->max_reg + 1) |
-            A5XX_SP_FS_CTRL_REG0_BRANCHSTACK(fs->branchstack) |
-            COND(fs->need_pixlod, A5XX_SP_FS_CTRL_REG0_PIXLODENABLE));
+   if (binning) {
+      emit(&b, A5XX_HLSQ_CONTROL_2_REG_FACEREGID(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(A5XX_REGID_EMPTY));
+      emit(&b, A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(A5XX_REGID_EMPTY));
+      emit(&b, A5XX_HLSQ_CONTROL_4_REG_XYCOORDREGID(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_4_REG_ZWCOORDREGID(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(A5XX_REGID_EMPTY) |
+               A5XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(A5XX_REGID_EMPTY));
+      emit_reg(&b, REG_A5XX_SP_FS_CTRL_REG0,
+               0x40002 |
+               A5XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
+               A5XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(1) |
+               A5XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(1));
+   } else {
+      emit(&b, A5XX_HLSQ_CONTROL_2_REG_FACEREGID(fs->face_regid) |
+               A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(fs->samp_id_regid) |
+               A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(fs->samp_mask_regid) |
+               A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(fs->ij_regid[6]));
+      emit(&b, A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(fs->ij_regid[0]) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(fs->ij_regid[1]) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[2]) |
+               A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(fs->ij_regid[3]));
+      emit(&b, A5XX_HLSQ_CONTROL_4_REG_XYCOORDREGID(fs->coord_regid) |
+               A5XX_HLSQ_CONTROL_4_REG_ZWCOORDREGID(zwcoord_regid) |
+               A5XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(fs->ij_regid[4]) |
+               A5XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(fs->ij_regid[5]));
+      emit_reg(&b, REG_A5XX_SP_FS_CTRL_REG0,
+               COND(fs->total_in_gt0, A5XX_SP_FS_CTRL_REG0_VARYING) |
+               0x40002 |
+               COND(fs_instrlen != 0, A5XX_SP_FS_CTRL_REG0_BUFFER) |
+               A5XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
+               A5XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fs->max_half_reg + 1) |
+               A5XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fs->max_reg + 1) |
+               A5XX_SP_FS_CTRL_REG0_BRANCHSTACK(fs->branchstack) |
+               COND(fs->need_pixlod, A5XX_SP_FS_CTRL_REG0_PIXLODENABLE));
+   }
 
    emit_reg(&b, REG_A5XX_HLSQ_UPDATE_CNTL, 0x020fffff);
    emit_reg(&b, REG_A5XX_VPC_GS_SIV_CNTL, 0x0000ffff);
    emit_reg(&b, REG_A5XX_SP_SP_CNTL, 0x00000010);
 
-   emit_reg(&b, REG_A5XX_GRAS_CNTL,
-            COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_GRAS_CNTL_IJ_PERSP_PIXEL) |
-            COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_GRAS_CNTL_IJ_PERSP_CENTROID) |
-            COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_GRAS_CNTL_IJ_PERSP_SAMPLE) |
-            COND(need_lin_pix, A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL) |
-            COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_GRAS_CNTL_IJ_LINEAR_CENTROID) |
-            COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_GRAS_CNTL_IJ_LINEAR_SAMPLE) |
-            COND(fs->fragcoord_compmask != 0,
-                 A5XX_GRAS_CNTL_COORD_MASK(fs->fragcoord_compmask)));
+   if (binning) {
+      emit_reg(&b, REG_A5XX_GRAS_CNTL, 0x0);
+      emit_pkt4(&b, REG_A5XX_RB_RENDER_CONTROL0, 2);
+      emit(&b, 0x0);
+      emit(&b, 0x0);
+      emit_pkt4(&b, REG_A5XX_SP_FS_OUTPUT_REG(0), 8);
+      for (uint32_t i = 0; i < 8; i++)
+         emit(&b, A5XX_SP_FS_OUTPUT_REG_REGID(A5XX_REGID_EMPTY));
+   } else {
+      emit_reg(&b, REG_A5XX_GRAS_CNTL,
+               COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_GRAS_CNTL_IJ_PERSP_PIXEL) |
+               COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_GRAS_CNTL_IJ_PERSP_CENTROID) |
+               COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_GRAS_CNTL_IJ_PERSP_SAMPLE) |
+               COND(need_lin_pix, A5XX_GRAS_CNTL_IJ_LINEAR_PIXEL) |
+               COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_GRAS_CNTL_IJ_LINEAR_CENTROID) |
+               COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_GRAS_CNTL_IJ_LINEAR_SAMPLE) |
+               COND(fs->fragcoord_compmask != 0,
+                    A5XX_GRAS_CNTL_COORD_MASK(fs->fragcoord_compmask)));
 
-   emit_pkt4(&b, REG_A5XX_RB_RENDER_CONTROL0, 2);
-   emit(&b, COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_PIXEL) |
-            COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_CENTROID) |
-            COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_SAMPLE) |
-            COND(need_lin_pix, A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL) |
-            COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_CENTROID) |
-            COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_SAMPLE) |
-            COND(fs->fragcoord_compmask != 0,
-                 A5XX_RB_RENDER_CONTROL0_COORD_MASK(fs->fragcoord_compmask)));
-   emit(&b, COND(A5XX_VALIDREG(fs->samp_mask_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEMASK) |
-            COND(fs->frag_face, A5XX_RB_RENDER_CONTROL1_FACENESS) |
-            COND(A5XX_VALIDREG(fs->samp_id_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEID) |
-            COND(A5XX_VALIDREG(fs->ij_regid[6]), A5XX_RB_RENDER_CONTROL1_CENTERRHW) |
-            COND(fs->sample_shading, A5XX_RB_RENDER_CONTROL1_SAMPLEMODE(3)));
+      emit_pkt4(&b, REG_A5XX_RB_RENDER_CONTROL0, 2);
+      emit(&b, COND(A5XX_VALIDREG(fs->ij_regid[0]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_PIXEL) |
+               COND(A5XX_VALIDREG(fs->ij_regid[2]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_CENTROID) |
+               COND(A5XX_VALIDREG(fs->ij_regid[4]), A5XX_RB_RENDER_CONTROL0_IJ_PERSP_SAMPLE) |
+               COND(need_lin_pix, A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_PIXEL) |
+               COND(A5XX_VALIDREG(fs->ij_regid[3]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_CENTROID) |
+               COND(A5XX_VALIDREG(fs->ij_regid[5]), A5XX_RB_RENDER_CONTROL0_IJ_LINEAR_SAMPLE) |
+               COND(fs->fragcoord_compmask != 0,
+                    A5XX_RB_RENDER_CONTROL0_COORD_MASK(fs->fragcoord_compmask)));
+      emit(&b, COND(A5XX_VALIDREG(fs->samp_mask_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEMASK) |
+               COND(fs->frag_face, A5XX_RB_RENDER_CONTROL1_FACENESS) |
+               COND(A5XX_VALIDREG(fs->samp_id_regid), A5XX_RB_RENDER_CONTROL1_SAMPLEID) |
+               COND(A5XX_VALIDREG(fs->ij_regid[6]), A5XX_RB_RENDER_CONTROL1_CENTERRHW) |
+               COND(fs->sample_shading, A5XX_RB_RENDER_CONTROL1_SAMPLEMODE(3)));
 
-   emit_pkt4(&b, REG_A5XX_SP_FS_OUTPUT_REG(0), 8);
-   for (uint32_t i = 0; i < 8; i++) {
-      emit(&b, A5XX_SP_FS_OUTPUT_REG_REGID(fs->color_regid[i]) |
-               COND(fs->color_regid[i] & A5XX_HALF_REG_ID,
-                    A5XX_SP_FS_OUTPUT_REG_HALF_PRECISION));
+      emit_pkt4(&b, REG_A5XX_SP_FS_OUTPUT_REG(0), 8);
+      for (uint32_t i = 0; i < 8; i++) {
+         emit(&b, A5XX_SP_FS_OUTPUT_REG_REGID(fs->color_regid[i]) |
+                  COND(fs->color_regid[i] & A5XX_HALF_REG_ID,
+                       A5XX_SP_FS_OUTPUT_REG_HALF_PRECISION));
+      }
    }
 
    emit_reg(&b, REG_A5XX_VPC_PACK,
@@ -1532,10 +1613,10 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
 
    emit_pkt4(&b, REG_A5XX_VPC_VARYING_INTERP_MODE(0), 8);
    for (uint32_t i = 0; i < 8; i++)
-      emit(&b, fs->vinterp[i]);
+      emit(&b, binning ? 0x0 : fs->vinterp[i]);
    emit_pkt4(&b, REG_A5XX_VPC_VARYING_PS_REPL_MODE(0), 8);
    for (uint32_t i = 0; i < 8; i++)
-      emit(&b, fs->vpsrepl[i]);
+      emit(&b, binning ? 0x0 : fs->vpsrepl[i]);
 
    const uint8_t clip_cull = vs->clip_mask | vs->cull_mask;
    emit_reg(&b, REG_A5XX_GRAS_VS_CL_CNTL,
@@ -1559,24 +1640,24 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit(&b, 0x000000fc);
    emit(&b, 0x00000000);
 
-   uint32_t nr = prog->rasterizer_discard ? 0 : prog->nr_cbufs;
+   uint32_t nr = (binning || prog->rasterizer_discard) ? 0 : prog->nr_cbufs;
    bool dual = false;
-   if (!prog->rasterizer_discard && fs->dual_src_blend) {
+   if (!binning && !prog->rasterizer_discard && fs->dual_src_blend) {
       nr = 2;
       dual = true;
    }
    emit_reg(&b, REG_A5XX_RB_FS_OUTPUT_CNTL,
             A5XX_RB_FS_OUTPUT_CNTL_MRT(nr) |
             COND(dual, A5XX_RB_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
-            COND(fs->writes_pos, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_Z) |
-            COND(fs->writes_smask, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK));
+            COND(!binning && fs->writes_pos, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_Z) |
+            COND(!binning && fs->writes_smask, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK));
    emit_reg(&b, REG_A5XX_SP_FS_OUTPUT_CNTL,
             A5XX_SP_FS_OUTPUT_CNTL_MRT(nr) |
             COND(dual, A5XX_SP_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
-            A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(fs->posz_regid) |
-            A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(fs->smask_regid));
+            A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(binning ? A5XX_REGID_EMPTY : fs->posz_regid) |
+            A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(binning ? A5XX_REGID_EMPTY : fs->smask_regid));
 
-   const bool fragz = fs->no_earlyz || fs->has_kill || fs->writes_pos;
+   const bool fragz = !binning && (fs->no_earlyz || fs->has_kill || fs->writes_pos);
    emit_reg(&b, REG_A5XX_RB_DEPTH_PLANE_CNTL,
             COND(fragz, A5XX_RB_DEPTH_PLANE_CNTL_FRAG_WRITES_Z) |
             COND(fragz && fs->fragcoord_compmask != 0,
@@ -1589,6 +1670,12 @@ tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
    emit_reg(&b, REG_A5XX_VPC_SO_OVERRIDE, 0x0);
 
    return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_program(uint32_t *out, const struct tu_a5xx_hw_prog *prog)
+{
+   return tu_a5xx_hw_emit_program_ex(out, prog, false);
 }
 
 uint32_t
@@ -1900,7 +1987,6 @@ tu_a5xx_hw_emit_const_direct(uint32_t *out,
 {
    struct a5xx_buf b = { .start = out, .cur = out };
    const enum a4xx_state_block sb = is_fs ? SB4_FS_SHADER : SB4_VS_SHADER;
-   emit_wfi(&b);
    emit_pkt7(&b, CP_LOAD_STATE4, 3 + dwords);
    emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
             CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
@@ -1924,7 +2010,6 @@ tu_a5xx_hw_emit_const_ptrs(uint32_t *out,
    struct a5xx_buf b = { .start = out, .cur = out };
    const enum a4xx_state_block sb = is_fs ? SB4_FS_SHADER : SB4_VS_SHADER;
    const uint32_t anum = align(num, 2);
-   emit_wfi(&b);
    emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2 * anum);
    emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
             CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
@@ -2165,17 +2250,20 @@ tu_a5xx_hw_emit_border_color_base(uint32_t *out, uint64_t iova)
 }
 
 uint32_t
-tu_a5xx_hw_emit_draw(uint32_t *out,
-                     uint32_t vk_topology,
-                     bool indexed,
-                     uint32_t index_size,
-                     uint64_t index_iova,
-                     uint32_t max_indices,
-                     uint32_t count,
-                     uint32_t instance_count,
-                     int32_t vertex_offset,
-                     uint32_t first_instance,
-                     uint32_t restart_index)
+tu_a5xx_hw_emit_draw_ex(uint32_t *out,
+                        uint32_t vk_topology,
+                        bool indexed,
+                        uint32_t index_size,
+                        uint64_t index_iova,
+                        uint32_t max_indices,
+                        uint32_t count,
+                        uint32_t instance_count,
+                        int32_t vertex_offset,
+                        uint32_t first_instance,
+                        uint32_t restart_index,
+                        bool emit_vis_override,
+                        bool use_visibility,
+                        uint32_t **vis_dword_out)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
    const enum pc_di_primtype prim = vk_topo_to_a5xx(vk_topology);
@@ -2190,14 +2278,19 @@ tu_a5xx_hw_emit_draw(uint32_t *out,
 
    emit_reg(&b, REG_A5XX_PC_RESTART_INDEX, restart_index);
 
-   emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
-   emit(&b, 0x1);
+   if (emit_vis_override) {
+      emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+      emit(&b, 0x1);
+   }
 
    emit_pkt7(&b, CP_DRAW_INDX_OFFSET, indexed ? 7 : 3);
+   if (vis_dword_out)
+      *vis_dword_out = b.cur;
    emit(&b, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
             CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(src_sel) |
             CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(idx_type) |
-            CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY));
+            CP_DRAW_INDX_OFFSET_0_VIS_CULL(
+               use_visibility ? USE_VISIBILITY : IGNORE_VISIBILITY));
    emit(&b, instance_count);
    emit(&b, count);
    if (indexed) {
@@ -2207,6 +2300,26 @@ tu_a5xx_hw_emit_draw(uint32_t *out,
    }
 
    return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_draw(uint32_t *out,
+                     uint32_t vk_topology,
+                     bool indexed,
+                     uint32_t index_size,
+                     uint64_t index_iova,
+                     uint32_t max_indices,
+                     uint32_t count,
+                     uint32_t instance_count,
+                     int32_t vertex_offset,
+                     uint32_t first_instance,
+                     uint32_t restart_index)
+{
+   return tu_a5xx_hw_emit_draw_ex(out, vk_topology, indexed, index_size,
+                                  index_iova, max_indices, count,
+                                  instance_count, vertex_offset,
+                                  first_instance, restart_index,
+                                  true, false, NULL);
 }
 
 uint32_t
@@ -2600,5 +2713,639 @@ tu_a5xx_hw_emit_cs_dispatch(uint32_t *out,
       emit(&b, CP_EXEC_CS_3_NGROUPS_Z(num_groups[2]));
    }
 
+   return (uint32_t)(b.cur - b.start);
+}
+
+/* ---- Milestone 10: Tiled GMEM & Hardware VSC Binning ---- */
+
+bool
+tu_a5xx_hw_gmem_color_fmt_ok(enum pipe_format pfmt)
+{
+   return a5xx_pipe2color(pfmt) != RB5_NONE &&
+          util_format_get_blockwidth(pfmt) == 1 &&
+          util_format_get_blockheight(pfmt) == 1;
+}
+
+bool
+tu_a5xx_hw_gmem_zs_fmt_ok(enum pipe_format pfmt)
+{
+   switch (pfmt) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z16_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static unsigned
+gmem_div_align(unsigned num, unsigned denom, unsigned al)
+{
+   return util_align_npot(DIV_ROUND_UP(num, denom), al);
+}
+
+static bool
+gmem_try_layout(struct tu_a5xx_hw_gmem_layout *gmem,
+                uint32_t gmem_size,
+                uint32_t gmem_page_align,
+                uint32_t width, uint32_t height,
+                uint32_t nbins_x, uint32_t nbins_y,
+                const uint32_t cbuf_cpp[8],
+                uint32_t zsbuf_cpp)
+{
+   const uint32_t tile_align_w = 64;
+   const uint32_t tile_align_h = 32;
+   const uint32_t tile_max_w = 1024;
+   const uint32_t tile_max_h = 1024;
+
+   if (!nbins_x || !nbins_y)
+      return false;
+
+   uint32_t bin_w = gmem_div_align(width, nbins_x, tile_align_w);
+   uint32_t bin_h = gmem_div_align(height, nbins_y, tile_align_h);
+   if (bin_w > tile_max_w || bin_h > tile_max_h)
+      return false;
+
+   uint32_t total = 0;
+   for (uint32_t i = 0; i < 8; i++) {
+      gmem->cbuf_base[i] = 0;
+      if (cbuf_cpp[i]) {
+         gmem->cbuf_base[i] = util_align_npot(total, gmem_page_align);
+         total = gmem->cbuf_base[i] + cbuf_cpp[i] * bin_w * bin_h;
+      }
+   }
+   gmem->zsbuf_base = 0;
+   if (zsbuf_cpp) {
+      gmem->zsbuf_base = util_align_npot(total, gmem_page_align);
+      total = gmem->zsbuf_base + zsbuf_cpp * bin_w * bin_h;
+   }
+
+   if (total > gmem_size)
+      return false;
+
+   gmem->bin_w = bin_w;
+   gmem->bin_h = bin_h;
+   gmem->nbins_x = DIV_ROUND_UP(width, bin_w);
+   gmem->nbins_y = DIV_ROUND_UP(height, bin_h);
+   return true;
+}
+
+bool
+tu_a5xx_hw_compute_gmem_layout(struct tu_a5xx_hw_gmem_layout *out,
+                               uint32_t gmem_size,
+                               uint32_t num_sp_cores,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t nr_cbufs,
+                               const uint32_t cbuf_cpp[8],
+                               uint32_t zsbuf_cpp)
+{
+   memset(out, 0, sizeof(*out));
+   if (!width || !height || !gmem_size)
+      return false;
+
+   bool has_any = (zsbuf_cpp != 0);
+   for (uint32_t i = 0; i < nr_cbufs && i < 8; i++) {
+      if (cbuf_cpp[i])
+         has_any = true;
+   }
+   if (!has_any)
+      return false;
+
+   const uint32_t tile_align_w = 64;
+   const uint32_t tile_align_h = 32;
+   const uint32_t tile_max_w = 1024;
+   const uint32_t tile_max_h = 1024;
+   const uint32_t gmem_page_align = MAX2(1u, num_sp_cores) * 0x1000u;
+
+   uint32_t nbins_x = 1, nbins_y = 1;
+   uint32_t max_nbins_x = MAX2(1u, DIV_ROUND_UP(width, tile_align_w));
+   uint32_t max_nbins_y = MAX2(1u, DIV_ROUND_UP(height, tile_align_h));
+
+   while (gmem_div_align(width, nbins_x, tile_align_w) > tile_max_w)
+      nbins_x++;
+   while (gmem_div_align(height, nbins_y, tile_align_h) > tile_max_h)
+      nbins_y++;
+
+   while (!gmem_try_layout(out, gmem_size, gmem_page_align,
+                           width, height, nbins_x, nbins_y,
+                           cbuf_cpp, zsbuf_cpp)) {
+      if (nbins_x >= max_nbins_x && nbins_y >= max_nbins_y)
+         return false;
+      if ((nbins_y > nbins_x || nbins_y >= max_nbins_y) &&
+          nbins_x < max_nbins_x) {
+         nbins_x++;
+      } else {
+         nbins_y++;
+      }
+   }
+
+   if (nbins_x > 1 && nbins_y < max_nbins_y &&
+       ((nbins_x - 1) * (nbins_y + 1)) < (nbins_x * nbins_y) &&
+       gmem_try_layout(out, gmem_size, gmem_page_align,
+                       width, height, nbins_x - 1, nbins_y + 1,
+                       cbuf_cpp, zsbuf_cpp)) {
+      nbins_x--;
+      nbins_y++;
+   } else if (nbins_y > 1 && nbins_x < max_nbins_x &&
+              ((nbins_x + 1) * (nbins_y - 1)) < (nbins_x * nbins_y) &&
+              gmem_try_layout(out, gmem_size, gmem_page_align,
+                              width, height, nbins_x + 1, nbins_y - 1,
+                              cbuf_cpp, zsbuf_cpp)) {
+      nbins_x++;
+      nbins_y--;
+   }
+
+   if (!gmem_try_layout(out, gmem_size, gmem_page_align,
+                        width, height, nbins_x, nbins_y,
+                        cbuf_cpp, zsbuf_cpp))
+      return false;
+
+   out->width = width;
+   out->height = height;
+   out->nr_cbufs = MIN2(nr_cbufs, 8u);
+   for (uint32_t i = 0; i < out->nr_cbufs; i++)
+      out->cbuf_cpp[i] = cbuf_cpp[i];
+   out->zsbuf_cpp = zsbuf_cpp;
+
+   /* Assign VSC pipes matching freedreno_gmem.c. */
+   const uint32_t npipes = A5XX_VSC_NUM_PIPES;
+   uint32_t tpp_x = 1, tpp_y = 1;
+   while (DIV_ROUND_UP(out->nbins_y, tpp_y) > npipes)
+      tpp_y += 2;
+   while ((DIV_ROUND_UP(out->nbins_y, tpp_y) *
+           DIV_ROUND_UP(out->nbins_x, tpp_x)) > npipes)
+      tpp_x += 1;
+   out->maxpw = tpp_x;
+   out->maxph = tpp_y;
+
+   uint32_t xoff = 0, yoff = 0, i;
+   for (i = 0; i < npipes; i++) {
+      struct tu_a5xx_hw_vsc_pipe *pipe = &out->vsc_pipe[i];
+      if (xoff >= out->nbins_x) {
+         xoff = 0;
+         yoff += tpp_y;
+      }
+      if (yoff >= out->nbins_y)
+         break;
+      pipe->x = xoff;
+      pipe->y = yoff;
+      pipe->w = MIN2(tpp_x, out->nbins_x - xoff);
+      pipe->h = MIN2(tpp_y, out->nbins_y - yoff);
+      xoff += tpp_x;
+   }
+   out->num_vsc_pipes = MAX2(1u, i);
+   return true;
+}
+
+bool
+tu_a5xx_hw_use_hw_binning(const struct tu_a5xx_hw_gmem_layout *gmem)
+{
+   if (gmem->maxpw > 15 || gmem->maxph > 15)
+      return false;
+   if ((gmem->maxpw * gmem->maxph) > 32)
+      return false;
+   return (gmem->nbins_x * gmem->nbins_y) > 2;
+}
+
+void
+tu_a5xx_hw_gmem_tiles(const struct tu_a5xx_hw_gmem_layout *gmem,
+                      struct tu_a5xx_hw_gmem_tile *out_tiles)
+{
+   uint32_t tile_n[A5XX_VSC_NUM_PIPES] = {0};
+   uint32_t t = 0, yoff = 0;
+   const uint32_t pipes_x = DIV_ROUND_UP(gmem->nbins_x, gmem->maxpw);
+
+   for (uint32_t i = 0; i < gmem->nbins_y; i++) {
+      uint32_t xoff = 0;
+      uint32_t bh = MIN2(gmem->bin_h, gmem->height - yoff);
+      for (uint32_t j = 0; j < gmem->nbins_x; j++) {
+         uint32_t p = ((i / gmem->maxph) * pipes_x) + (j / gmem->maxpw);
+         uint32_t bw = MIN2(gmem->bin_w, gmem->width - xoff);
+         struct tu_a5xx_hw_gmem_tile *tile = &out_tiles[t++];
+         tile->xoff = xoff;
+         tile->yoff = yoff;
+         tile->bin_w = bw;
+         tile->bin_h = bh;
+         tile->p = (uint8_t)p;
+         tile->n = (uint8_t)tile_n[p]++;
+         xoff += bw;
+      }
+      yoff += bh;
+   }
+
+   /* 'S' pattern across alternating rows for better texture cache locality. */
+   for (uint32_t i = 0; i < gmem->nbins_y; i += 2) {
+      uint32_t col0 = gmem->nbins_x * i;
+      for (uint32_t j = 0; j < gmem->nbins_x / 2; j++) {
+         struct tu_a5xx_hw_gmem_tile tmp = out_tiles[col0 + j];
+         out_tiles[col0 + j] = out_tiles[col0 + gmem->nbins_x - j - 1];
+         out_tiles[col0 + gmem->nbins_x - j - 1] = tmp;
+      }
+   }
+}
+
+uint32_t
+tu_a5xx_hw_emit_render_cntl(uint32_t *out, bool blit, bool binning)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_reg(&b, REG_A5XX_RB_RENDER_CNTL,
+            COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
+            COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
+            COND(!blit, 0x8));
+   emit_reg(&b, REG_A5XX_GRAS_SC_CNTL,
+            0x00000008 |
+            COND(binning, A5XX_GRAS_SC_CNTL_BINNING_PASS));
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_vis_override(uint32_t *out, uint32_t val)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+   emit(&b, val);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_tile_init(uint32_t *out,
+                          uint32_t nr_cbufs,
+                          const struct tu_a5xx_hw_mrt *bufs,
+                          const struct tu_a5xx_hw_zs *zs,
+                          const struct tu_a5xx_hw_gmem_layout *gmem,
+                          uint32_t num_sp_cores,
+                          uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t sp_pwr = num_sp_cores ? (num_sp_cores - 1) : 0;
+
+   /* Restore 3D mode registers in case a BLIT2D copy ran earlier in this cmdbuf. */
+   emit_reg(&b, REG_A5XX_RB_MODE_CNTL, 0x00000044);
+   emit_reg(&b, REG_A5XX_SP_MODE_CNTL, 0x0000001e);
+   emit_reg(&b, REG_A5XX_TPL1_MODE_CNTL, 0x00000544);
+   emit_reg(&b, REG_A5XX_HLSQ_MODE_CNTL, 0x00000001);
+   emit_reg(&b, REG_A5XX_VPC_MODE_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL, 0x0);
+
+   emit_lrz_flush(&b, ts_iova);
+
+   emit_reg(&b, REG_A5XX_GRAS_CL_CNTL, 0x00000080);
+
+   emit_pkt7(&b, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   emit(&b, 0x0);
+
+   emit_reg(&b, REG_A5XX_PC_POWER_CNTL, sp_pwr);
+   emit_reg(&b, REG_A5XX_VFD_POWER_CNTL, sp_pwr);
+
+   emit_wfi(&b);
+   emit_reg(&b, REG_A5XX_RB_CCU_CNTL, 0x7c13c080);
+
+   emit_zs_impl(&b, zs, gmem);
+   emit_mrt_impl(&b, nr_cbufs, bufs, false, gmem);
+
+   emit_reg(&b, REG_A5XX_VPC_SO_OVERRIDE, 0x0);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_binning_prologue(uint32_t *out,
+                                 const struct tu_a5xx_hw_gmem_layout *gmem,
+                                 uint64_t vsc_size_iova,
+                                 uint64_t vsc_pipe_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t x2 = gmem->width - 1;
+   const uint32_t y2 = gmem->height - 1;
+
+   emit_render_mode(&b, BINNING);
+
+   emit_reg(&b, REG_A5XX_RB_CNTL,
+            A5XX_RB_CNTL_WIDTH(gmem->bin_w) |
+            A5XX_RB_CNTL_HEIGHT(gmem->bin_h));
+
+   emit_pkt4(&b, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+   emit(&b, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
+            A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+   emit(&b, A5XX_GRAS_SC_WINDOW_SCISSOR_BR_X(x2) |
+            A5XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(y2));
+
+   emit_pkt4(&b, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
+   emit(&b, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
+   emit(&b, A5XX_RB_RESOLVE_CNTL_2_X(x2) | A5XX_RB_RESOLVE_CNTL_2_Y(y2));
+
+   emit_pkt4(&b, REG_A5XX_VSC_BIN_SIZE, 3);
+   emit(&b, A5XX_VSC_BIN_SIZE_WIDTH(gmem->bin_w) |
+            A5XX_VSC_BIN_SIZE_HEIGHT(gmem->bin_h));
+   emit_qw(&b, vsc_size_iova);
+
+   emit_pkt4(&b, REG_A5XX_UNKNOWN_0BC5, 2);
+   emit(&b, 0x0);
+   emit(&b, 0x0);
+
+   emit_pkt4(&b, REG_A5XX_VSC_PIPE_CONFIG_REG(0), A5XX_VSC_NUM_PIPES);
+   for (uint32_t i = 0; i < A5XX_VSC_NUM_PIPES; i++) {
+      const struct tu_a5xx_hw_vsc_pipe *pipe = &gmem->vsc_pipe[i];
+      emit(&b, A5XX_VSC_PIPE_CONFIG_REG_X(pipe->x) |
+               A5XX_VSC_PIPE_CONFIG_REG_Y(pipe->y) |
+               A5XX_VSC_PIPE_CONFIG_REG_W(pipe->w) |
+               A5XX_VSC_PIPE_CONFIG_REG_H(pipe->h));
+   }
+
+   emit_pkt4(&b, REG_A5XX_VSC_PIPE_DATA_ADDRESS_LO(0), A5XX_VSC_NUM_PIPES * 2);
+   for (uint32_t i = 0; i < A5XX_VSC_NUM_PIPES; i++)
+      emit_qw(&b, vsc_pipe_iova + (uint64_t)i * A5XX_VSC_PIPE_SIZE);
+
+   emit_pkt4(&b, REG_A5XX_VSC_PIPE_DATA_LENGTH_REG(0), A5XX_VSC_NUM_PIPES);
+   for (uint32_t i = 0; i < A5XX_VSC_NUM_PIPES; i++)
+      emit(&b, A5XX_VSC_PIPE_SIZE - 32);
+
+   emit_msaa_one(&b);
+
+   emit_reg(&b, REG_A5XX_VPC_MODE_CNTL, A5XX_VPC_MODE_CNTL_BINNING_PASS);
+   emit_event(&b, VSC_BINNING_START, 0, false);
+
+   emit_reg(&b, REG_A5XX_RB_WINDOW_OFFSET,
+            A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_binning_epilogue(uint32_t *out, uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_event(&b, VSC_BINNING_END, ts_iova, false);
+   emit_event(&b, CACHE_FLUSH_TS, ts_iova, true);
+   emit_wfi(&b);
+   emit_reg(&b, REG_A5XX_VPC_MODE_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_VPC_SO_OVERRIDE, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
+   emit_lrz_flush(&b, ts_iova);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_set_render_mode_gmem(uint32_t *out)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_render_mode(&b, GMEM);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_tile_prep(uint32_t *out,
+                          const struct tu_a5xx_hw_gmem_tile *tile,
+                          bool use_binning,
+                          const struct tu_a5xx_hw_gmem_layout *gmem,
+                          uint64_t vsc_size_iova,
+                          uint64_t vsc_pipe_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t x1 = tile->xoff;
+   const uint32_t y1 = tile->yoff;
+   const uint32_t x2 = tile->xoff + tile->bin_w - 1;
+   const uint32_t y2 = tile->yoff + tile->bin_h - 1;
+
+   emit_pkt4(&b, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+   emit(&b, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(x1) |
+            A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(y1));
+   emit(&b, A5XX_GRAS_SC_WINDOW_SCISSOR_BR_X(x2) |
+            A5XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(y2));
+
+   emit_pkt4(&b, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
+   emit(&b, A5XX_RB_RESOLVE_CNTL_1_X(x1) | A5XX_RB_RESOLVE_CNTL_1_Y(y1));
+   emit(&b, A5XX_RB_RESOLVE_CNTL_2_X(x2) | A5XX_RB_RESOLVE_CNTL_2_Y(y2));
+
+   if (use_binning) {
+      const struct tu_a5xx_hw_vsc_pipe *pipe = &gmem->vsc_pipe[tile->p];
+      emit_pkt7(&b, CP_WAIT_FOR_ME, 0);
+      emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+      emit(&b, 0x0);
+      emit_pkt7(&b, CP_SET_BIN_DATA5, 5);
+      emit(&b, CP_SET_BIN_DATA5_0_VSC_SIZE(pipe->w * pipe->h) |
+               CP_SET_BIN_DATA5_0_VSC_N(tile->n));
+      emit_qw(&b, vsc_pipe_iova + (uint64_t)tile->p * A5XX_VSC_PIPE_SIZE);
+      emit_qw(&b, vsc_size_iova + (uint64_t)tile->p * 4);
+   } else {
+      emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+      emit(&b, 0x1);
+   }
+
+   emit_reg(&b, REG_A5XX_RB_WINDOW_OFFSET,
+            A5XX_RB_WINDOW_OFFSET_X(x1) | A5XX_RB_WINDOW_OFFSET_Y(y1));
+   return (uint32_t)(b.cur - b.start);
+}
+
+static void
+emit_mem2gmem_surf(struct a5xx_buf *b,
+                   uint32_t gmem_base,
+                   uint32_t cpp,
+                   const struct tu_a5xx_hw_gmem_layout *gmem,
+                   enum a5xx_blit_buf buf,
+                   uint64_t ts_iova)
+{
+   const uint32_t stride = gmem->bin_w * cpp;
+   const uint32_t size = stride * gmem->bin_h;
+
+   emit_pkt4(b, REG_A5XX_RB_BLIT_FLAG_DST, 4);
+   emit(b, 0x0);
+   emit(b, 0x0);
+   emit(b, 0x0);
+   emit(b, 0x0);
+
+   emit_pkt4(b, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
+   emit(b, 0x0);
+   emit(b, gmem_base);
+   emit(b, 0x0);
+   emit(b, A5XX_RB_BLIT_DST_PITCH(stride));
+   emit(b, A5XX_RB_BLIT_DST_ARRAY_PITCH(size));
+
+   emit_reg(b, REG_A5XX_RB_BLIT_CNTL, A5XX_RB_BLIT_CNTL_BUF(buf));
+   emit_event(b, CCU_RESOLVE, ts_iova, true);
+}
+
+uint32_t
+tu_a5xx_hw_emit_mem2gmem(uint32_t *out,
+                         const struct tu_a5xx_hw_gmem_layout *gmem,
+                         uint32_t nr_cbufs,
+                         const struct tu_a5xx_hw_mrt *bufs,
+                         uint32_t restore_color_mask,
+                         const struct tu_a5xx_hw_zs *zs,
+                         bool restore_zs,
+                         uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+
+   emit_mrt_impl(&b, nr_cbufs, bufs, false, NULL);
+   emit_reg(&b, REG_A5XX_RB_CNTL,
+            A5XX_RB_CNTL_WIDTH(gmem->bin_w) |
+            A5XX_RB_CNTL_HEIGHT(gmem->bin_h) |
+            A5XX_RB_CNTL_BYPASS);
+   emit_msaa_one(&b);
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL, 0x0);
+
+   for (uint32_t i = 0; i < nr_cbufs && i < 8; i++) {
+      if (!bufs[i].valid || !(restore_color_mask & (1u << i)))
+         continue;
+      emit_mem2gmem_surf(&b, gmem->cbuf_base[i], gmem->cbuf_cpp[i],
+                         gmem, (enum a5xx_blit_buf)(BLIT_MRT0 + i), ts_iova);
+   }
+
+   if (restore_zs && zs && zs->valid) {
+      /* Hack-import linear sysmem depth/stencil via MRT0 (matches fd5_gmem.c). */
+      const enum a5xx_color_fmt fmt = a5xx_pipe2color(zs->format);
+      emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
+      emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(TILE5_LINEAR) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX));
+      emit(&b, A5XX_RB_MRT_PITCH(zs->stride));
+      emit(&b, A5XX_RB_MRT_ARRAY_PITCH(zs->layer_stride));
+      emit_qw(&b, zs->iova);
+      emit_mem2gmem_surf(&b, gmem->zsbuf_base, gmem->zsbuf_cpp,
+                         gmem, BLIT_MRT0, ts_iova);
+   }
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_tile_renderprep(uint32_t *out,
+                                const struct tu_a5xx_hw_gmem_layout *gmem,
+                                uint32_t nr_cbufs,
+                                const struct tu_a5xx_hw_mrt *bufs,
+                                const struct tu_a5xx_hw_zs *zs)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_reg(&b, REG_A5XX_RB_CNTL,
+            A5XX_RB_CNTL_WIDTH(gmem->bin_w) |
+            A5XX_RB_CNTL_HEIGHT(gmem->bin_h));
+   emit_zs_impl(&b, zs, gmem);
+   emit_mrt_impl(&b, nr_cbufs, bufs, false, gmem);
+   emit_msaa_one(&b);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_gmem_clear_color(uint32_t *out,
+                                 uint32_t mrt_idx,
+                                 enum pipe_format pfmt,
+                                 const uint32_t color_u32[4],
+                                 uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   union util_color uc;
+   a5xx_pack_clear_color(pfmt, a5xx_pipe2swap(pfmt), color_u32, &uc);
+
+   emit_reg(&b, REG_A5XX_RB_BLIT_CNTL,
+            A5XX_RB_BLIT_CNTL_BUF((enum a5xx_blit_buf)(BLIT_MRT0 + mrt_idx)));
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL,
+            A5XX_RB_CLEAR_CNTL_FAST_CLEAR | A5XX_RB_CLEAR_CNTL_MASK(0xf));
+   emit_pkt4(&b, REG_A5XX_RB_CLEAR_COLOR_DW0, 4);
+   emit(&b, uc.ui[0]);
+   emit(&b, uc.ui[1]);
+   emit(&b, uc.ui[2]);
+   emit(&b, uc.ui[3]);
+   emit_event(&b, CCU_RESOLVE, ts_iova, true);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_gmem_clear_ds(uint32_t *out,
+                              enum pipe_format pfmt,
+                              bool clear_depth,
+                              bool clear_stencil,
+                              double depth,
+                              uint8_t stencil,
+                              uint64_t ts_iova)
+{
+   uint32_t mask = 0;
+   if (clear_depth)
+      mask |= 0x1;
+   if (clear_stencil)
+      mask |= 0x2;
+   if (!mask)
+      return 0;
+
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t packed = util_pack_z_stencil(pfmt, depth, stencil);
+   emit_reg(&b, REG_A5XX_RB_BLIT_CNTL, A5XX_RB_BLIT_CNTL_BUF(BLIT_ZS));
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL,
+            A5XX_RB_CLEAR_CNTL_FAST_CLEAR | A5XX_RB_CLEAR_CNTL_MASK(mask));
+   emit_reg(&b, REG_A5XX_RB_CLEAR_COLOR_DW0, packed);
+   emit_event(&b, CCU_RESOLVE, ts_iova, true);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_gmem_clear_end(uint32_t *out)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL, 0x0);
+   return (uint32_t)(b.cur - b.start);
+}
+
+static void
+emit_gmem2mem_surf(struct a5xx_buf *b,
+                   uint64_t sysmem_iova,
+                   uint32_t pitch,
+                   uint32_t layer_stride,
+                   enum a5xx_blit_buf buf,
+                   uint64_t ts_iova)
+{
+   emit_pkt4(b, REG_A5XX_RB_BLIT_FLAG_DST, 4);
+   emit(b, 0x0);
+   emit(b, 0x0);
+   emit(b, 0x0);
+   emit(b, 0x0);
+
+   emit_pkt4(b, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
+   emit(b, 0x00000004); /* linear dst */
+   emit_qw(b, sysmem_iova);
+   emit(b, A5XX_RB_BLIT_DST_PITCH(pitch));
+   emit(b, A5XX_RB_BLIT_DST_ARRAY_PITCH(layer_stride));
+
+   emit_reg(b, REG_A5XX_RB_BLIT_CNTL, A5XX_RB_BLIT_CNTL_BUF(buf));
+   emit_reg(b, REG_A5XX_RB_CLEAR_CNTL, 0x0);
+   emit_event(b, CCU_RESOLVE, ts_iova, true);
+}
+
+uint32_t
+tu_a5xx_hw_emit_gmem2mem(uint32_t *out,
+                         const struct tu_a5xx_hw_gmem_layout *gmem,
+                         uint32_t nr_cbufs,
+                         const struct tu_a5xx_hw_mrt *bufs,
+                         uint32_t store_color_mask,
+                         const struct tu_a5xx_hw_zs *zs,
+                         bool store_zs,
+                         uint64_t ts_iova)
+{
+   (void)gmem;
+   struct a5xx_buf b = { .start = out, .cur = out };
+
+   if (store_zs && zs && zs->valid) {
+      emit_gmem2mem_surf(&b, zs->iova, zs->stride, zs->layer_stride,
+                         BLIT_ZS, ts_iova);
+   }
+   for (uint32_t i = 0; i < nr_cbufs && i < 8; i++) {
+      if (!bufs[i].valid || !(store_color_mask & (1u << i)))
+         continue;
+      emit_gmem2mem_surf(&b, bufs[i].iova, bufs[i].stride, bufs[i].layer_stride,
+                         (enum a5xx_blit_buf)(BLIT_MRT0 + i), ts_iova);
+   }
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_tile_fini(uint32_t *out, uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt7(&b, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   emit(&b, 0x0);
+   emit_lrz_flush(&b, ts_iova);
+   emit_event(&b, PC_CCU_INVALIDATE_COLOR, ts_iova, false);
+   emit_event(&b, PC_CCU_INVALIDATE_DEPTH, ts_iova, false);
+   emit_cache_flush(&b);
+   emit_render_mode(&b, BYPASS);
    return (uint32_t)(b.cur - b.start);
 }

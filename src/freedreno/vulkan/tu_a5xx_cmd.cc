@@ -568,6 +568,12 @@ tu_a5xx_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
    a5xx_flush_all(cmd);
 }
 
+void
+tu_a5xx_emit_rp_clears_bypass(struct tu_cmd_buffer *cmd, uint32_t subpass_idx)
+{
+   a5xx_emit_rp_clears(cmd, subpass_idx);
+}
+
 static VKAPI_ATTR void VKAPI_CALL
 tu_a5xx_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
                             const VkRenderPassBeginInfo *pRenderPassBegin,
@@ -597,7 +603,7 @@ tu_a5xx_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
       cmd->state.clear_values = NULL;
    }
 
-   if (cmd->state.clear_values)
+   if (!tu_a5xx_rp_begin(cmd) && cmd->state.clear_values)
       a5xx_emit_rp_clears(cmd, 0);
 }
 
@@ -619,6 +625,7 @@ tu_a5xx_CmdNextSubpass2(VkCommandBuffer commandBuffer,
                         const VkSubpassEndInfo *pSubpassEndInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_a5xx_rp_flush_fallback(cmd);
    const struct tu_render_pass *pass = cmd->state.pass;
    const uint32_t next_idx = (uint32_t)(cmd->state.subpass - pass->subpasses) + 1;
    if (next_idx < pass->subpass_count) {
@@ -648,7 +655,7 @@ tu_a5xx_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
-   a5xx_flush_all(cmd);
+   tu_a5xx_rp_end(cmd);
 
    if (cmd->state.clear_values) {
       vk_free(&cmd->vk.pool->alloc, cmd->state.clear_values);
@@ -676,6 +683,7 @@ tu_a5xx_CmdClearAttachments(VkCommandBuffer commandBuffer,
                             const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_a5xx_rp_flush_fallback(cmd);
    const struct tu_subpass *subpass = cmd->state.subpass;
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
    if (!subpass || !fb)

@@ -409,6 +409,149 @@ uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
 #define A5XX_MAX_CS_PROGRAM_DWORDS 128
 #define A5XX_MAX_CS_DISPATCH_DWORDS 32
 
+/* ---- Milestone 10: Tiled GMEM & Hardware VSC Binning ---- */
+
+#define A5XX_VSC_NUM_PIPES              16
+#define A5XX_VSC_PIPE_SIZE         0x20000
+#define A5XX_MAX_TILE_INIT_DWORDS      256
+#define A5XX_MAX_BIN_PROLOGUE_DWORDS   160
+#define A5XX_MAX_BIN_EPILOGUE_DWORDS    32
+#define A5XX_MAX_TILE_PREP_DWORDS       32
+#define A5XX_MAX_MEM2GMEM_DWORDS       320
+#define A5XX_MAX_RENDERPREP_DWORDS     224
+#define A5XX_MAX_GMEM_CLEAR_DWORDS      64
+#define A5XX_MAX_GMEM2MEM_DWORDS       192
+#define A5XX_MAX_TILE_FINI_DWORDS       48
+
+struct tu_a5xx_hw_vsc_pipe {
+   uint16_t x, y, w, h;
+};
+
+struct tu_a5xx_hw_gmem_tile {
+   uint16_t xoff, yoff;
+   uint16_t bin_w, bin_h;
+   uint8_t p, n;
+};
+
+struct tu_a5xx_hw_gmem_layout {
+   uint32_t width, height;
+   uint32_t bin_w, bin_h;
+   uint32_t nbins_x, nbins_y;
+   uint32_t nr_cbufs;
+   uint32_t cbuf_base[8];
+   uint32_t cbuf_cpp[8];
+   uint32_t zsbuf_base;
+   uint32_t zsbuf_cpp;
+   uint32_t maxpw, maxph;
+   uint32_t num_vsc_pipes;
+   struct tu_a5xx_hw_vsc_pipe vsc_pipe[A5XX_VSC_NUM_PIPES];
+};
+
+bool tu_a5xx_hw_gmem_color_fmt_ok(enum pipe_format pfmt);
+bool tu_a5xx_hw_gmem_zs_fmt_ok(enum pipe_format pfmt);
+
+bool tu_a5xx_hw_compute_gmem_layout(struct tu_a5xx_hw_gmem_layout *out,
+                                    uint32_t gmem_size,
+                                    uint32_t num_sp_cores,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t nr_cbufs,
+                                    const uint32_t cbuf_cpp[8],
+                                    uint32_t zsbuf_cpp);
+
+bool tu_a5xx_hw_use_hw_binning(const struct tu_a5xx_hw_gmem_layout *gmem);
+
+void tu_a5xx_hw_gmem_tiles(const struct tu_a5xx_hw_gmem_layout *gmem,
+                           struct tu_a5xx_hw_gmem_tile *out_tiles);
+
+uint32_t tu_a5xx_hw_emit_render_cntl(uint32_t *out, bool blit, bool binning);
+uint32_t tu_a5xx_hw_emit_vis_override(uint32_t *out, uint32_t val);
+
+uint32_t tu_a5xx_hw_emit_program_ex(uint32_t *out,
+                                    const struct tu_a5xx_hw_prog *prog,
+                                    bool binning);
+
+uint32_t tu_a5xx_hw_emit_draw_ex(uint32_t *out,
+                                 uint32_t vk_topology,
+                                 bool indexed,
+                                 uint32_t index_size,
+                                 uint64_t index_iova,
+                                 uint32_t max_indices,
+                                 uint32_t count,
+                                 uint32_t instance_count,
+                                 int32_t vertex_offset,
+                                 uint32_t first_instance,
+                                 uint32_t restart_index,
+                                 bool emit_vis_override,
+                                 bool use_visibility,
+                                 uint32_t **vis_dword_out);
+
+uint32_t tu_a5xx_hw_emit_tile_init(uint32_t *out,
+                                   uint32_t nr_cbufs,
+                                   const struct tu_a5xx_hw_mrt *bufs,
+                                   const struct tu_a5xx_hw_zs *zs,
+                                   const struct tu_a5xx_hw_gmem_layout *gmem,
+                                   uint32_t num_sp_cores,
+                                   uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_binning_prologue(uint32_t *out,
+                                          const struct tu_a5xx_hw_gmem_layout *gmem,
+                                          uint64_t vsc_size_iova,
+                                          uint64_t vsc_pipe_iova);
+
+uint32_t tu_a5xx_hw_emit_binning_epilogue(uint32_t *out, uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_set_render_mode_gmem(uint32_t *out);
+
+uint32_t tu_a5xx_hw_emit_tile_prep(uint32_t *out,
+                                   const struct tu_a5xx_hw_gmem_tile *tile,
+                                   bool use_binning,
+                                   const struct tu_a5xx_hw_gmem_layout *gmem,
+                                   uint64_t vsc_size_iova,
+                                   uint64_t vsc_pipe_iova);
+
+uint32_t tu_a5xx_hw_emit_mem2gmem(uint32_t *out,
+                                  const struct tu_a5xx_hw_gmem_layout *gmem,
+                                  uint32_t nr_cbufs,
+                                  const struct tu_a5xx_hw_mrt *bufs,
+                                  uint32_t restore_color_mask,
+                                  const struct tu_a5xx_hw_zs *zs,
+                                  bool restore_zs,
+                                  uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_tile_renderprep(uint32_t *out,
+                                         const struct tu_a5xx_hw_gmem_layout *gmem,
+                                         uint32_t nr_cbufs,
+                                         const struct tu_a5xx_hw_mrt *bufs,
+                                         const struct tu_a5xx_hw_zs *zs);
+
+uint32_t tu_a5xx_hw_emit_gmem_clear_color(uint32_t *out,
+                                          uint32_t mrt_idx,
+                                          enum pipe_format pfmt,
+                                          const uint32_t color_u32[4],
+                                          uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_gmem_clear_ds(uint32_t *out,
+                                       enum pipe_format pfmt,
+                                       bool clear_depth,
+                                       bool clear_stencil,
+                                       double depth,
+                                       uint8_t stencil,
+                                       uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_gmem_clear_end(uint32_t *out);
+
+uint32_t tu_a5xx_hw_emit_gmem2mem(uint32_t *out,
+                                  const struct tu_a5xx_hw_gmem_layout *gmem,
+                                  uint32_t nr_cbufs,
+                                  const struct tu_a5xx_hw_mrt *bufs,
+                                  uint32_t store_color_mask,
+                                  const struct tu_a5xx_hw_zs *zs,
+                                  bool store_zs,
+                                  uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_tile_fini(uint32_t *out, uint64_t ts_iova);
+
 uint32_t tu_a5xx_hw_emit_draw_indirect(uint32_t *out,
                                       uint32_t vk_topology,
                                       bool indexed,
