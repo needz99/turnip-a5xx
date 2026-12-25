@@ -221,6 +221,8 @@ struct tu_a5xx_dev_ctx {
    mtx_t lock;
    struct list_head uploads;
    uint64_t cs_ts_iova;
+   uint64_t blit_vb_iova;
+   struct tu_a5xx_pipeline *blit_pipe[3]; /* 0=float, 1=uint, 2=sint */
 };
 
 struct tu_a5xx_cmd_state {
@@ -258,6 +260,7 @@ struct tu_a5xx_cmd_state {
 static pthread_mutex_t g_a5xx_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct hash_table *g_a5xx_dev_map = NULL;
 static struct hash_table *g_a5xx_cmd_map = NULL;
+static void a5xx_stage_finish(struct tu_device *dev, struct tu_a5xx_shader_stage *st);
 
 static struct tu_a5xx_dev_ctx *
 a5xx_get_dev_ctx(struct tu_device *dev)
@@ -291,6 +294,14 @@ tu_a5xx_device_finish_pipeline(struct tu_device *dev)
 
    if (!ctx)
       return;
+   for (int i = 0; i < 3; i++) {
+      if (ctx->blit_pipe[i]) {
+         a5xx_stage_finish(dev, &ctx->blit_pipe[i]->vs);
+         a5xx_stage_finish(dev, &ctx->blit_pipe[i]->fs);
+         free(ctx->blit_pipe[i]);
+         ctx->blit_pipe[i] = NULL;
+      }
+   }
    list_for_each_entry_safe(struct tu_a5xx_upload_chunk, ch, &ctx->uploads, link) {
       list_del(&ch->link);
       tu_bo_finish(dev, ch->bo);
@@ -2814,6 +2825,367 @@ tu_a5xx_CmdDispatchIndirect(VkCommandBuffer _cmd,
    VK_FROM_HANDLE(tu_buffer, buf, _buffer);
    const uint32_t groups[3] = { 1, 1, 1 };
    a5xx_emit_dispatch_common(cmd, groups, true, buf->vk.device_address + offset);
+}
+
+
+/* ---- Internal NIR-built scaled/flipped color blit pipeline ---- */
+
+static bool
+a5xx_finish_nir_stage(struct tu_device *dev,
+                      nir_shader *nir,
+                      struct tu_a5xx_shader_stage *out)
+{
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_system_values);
+
+   struct ir3_optimize_options opt_opts = {};
+   ir3_optimize_loop(dev->compiler, &opt_opts, nir);
+   ir3_nir_lower_io_vars_to_temporaries(nir);
+   nir_assign_io_var_locations(nir, nir_var_shader_in);
+   nir_assign_io_var_locations(nir, nir_var_shader_out);
+   ir3_nir_lower_io(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   struct ir3_shader_nir_options ir3_nir_opts = {};
+   ir3_finalize_nir(dev->compiler, &ir3_nir_opts, nir);
+
+   struct ir3_shader_options sh_opts = {
+      .api_wavesize = IR3_SINGLE_ONLY,
+      .real_wavesize = IR3_SINGLE_ONLY,
+      .push_consts_type = IR3_PUSH_CONSTS_NONE,
+      .nir_options = ir3_nir_opts,
+   };
+
+   ralloc_steal(NULL, nir);
+   struct ir3_shader *ir3_sh = ir3_shader_from_nir(dev->compiler, nir, &sh_opts);
+   if (!ir3_sh) {
+      ralloc_free(nir);
+      return false;
+   }
+
+   struct ir3_shader_key ir3_key = {};
+   struct ir3_shader_variant *v = ir3_shader_create_variant(ir3_sh, &ir3_key, false);
+   if (!v || !v->bin) {
+      ir3_shader_destroy(ir3_sh);
+      return false;
+   }
+
+   const uint32_t bin_bytes = v->info.size;
+   VkResult res = tu_suballoc_bo_alloc(&out->bin_bo, &dev->pipeline_suballoc,
+                                       align(bin_bytes, 128), 128);
+   if (res != VK_SUCCESS) {
+      ir3_shader_destroy(ir3_sh);
+      return false;
+   }
+   memcpy(tu_suballoc_bo_map(&out->bin_bo), v->bin, bin_bytes);
+
+   out->const_data_offset = v->info.constant_data_offset;
+   out->const_data_size = v->constant_data_size;
+   if (out->const_data_size > 0) {
+      out->const_data_copy = static_cast<uint32_t *>(malloc(out->const_data_size));
+      memcpy(out->const_data_copy,
+             reinterpret_cast<const uint8_t *>(v->bin) + out->const_data_offset,
+             out->const_data_size);
+   }
+   out->const_state = *ir3_const_state(v);
+   out->imm_count = v->imm_state.count;
+   if (out->imm_count > 0) {
+      out->imm_values = static_cast<uint32_t *>(malloc(out->imm_count * sizeof(uint32_t)));
+      memcpy(out->imm_values, v->imm_state.values, out->imm_count * sizeof(uint32_t));
+   }
+   out->constlen_vec4 = v->constlen;
+   out->instrlen = v->instrlen;
+   out->variant = v;
+   return true;
+}
+
+static struct tu_a5xx_pipeline *
+a5xx_get_blit_pipeline(struct tu_device *dev, int kind, uint64_t *vb_iova_out)
+{
+   struct tu_a5xx_dev_ctx *ctx = a5xx_get_dev_ctx(dev);
+   if (!ctx->blit_vb_iova) {
+      void *cpu = NULL;
+      uint64_t iova = 0;
+      static const float verts[12] = {
+         -1.0f, -1.0f, 0.0f, 0.0f,
+          3.0f, -1.0f, 2.0f, 0.0f,
+         -1.0f,  3.0f, 0.0f, 2.0f,
+      };
+      if (a5xx_upload_alloc(dev, sizeof(verts), 64, &cpu, &iova)) {
+         memcpy(cpu, verts, sizeof(verts));
+         mtx_lock(&ctx->lock);
+         if (!ctx->blit_vb_iova)
+            ctx->blit_vb_iova = iova;
+         mtx_unlock(&ctx->lock);
+      }
+   }
+   *vb_iova_out = ctx->blit_vb_iova;
+   if (!ctx->blit_vb_iova)
+      return NULL;
+
+   mtx_lock(&ctx->lock);
+   if (ctx->blit_pipe[kind]) {
+      struct tu_a5xx_pipeline *existing = ctx->blit_pipe[kind];
+      mtx_unlock(&ctx->lock);
+      return existing;
+   }
+   mtx_unlock(&ctx->lock);
+
+   const nir_shader_compiler_options *nir_opts =
+      ir3_get_compiler_options(dev->compiler);
+
+   /* Vertex shader: pass through vec2 pos & vec2 uv */
+   nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, nir_opts, "a5xx_blit_vs");
+   nir_variable *v_in_pos = nir_variable_create(vb.shader, nir_var_shader_in, glsl_vec2_type(), "in_pos");
+   v_in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   nir_variable *v_in_uv = nir_variable_create(vb.shader, nir_var_shader_in, glsl_vec2_type(), "in_uv");
+   v_in_uv->data.location = VERT_ATTRIB_GENERIC1;
+   nir_variable *v_out_pos = nir_variable_create(vb.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   v_out_pos->data.location = VARYING_SLOT_POS;
+   nir_variable *v_out_uv = nir_variable_create(vb.shader, nir_var_shader_out, glsl_vec2_type(), "out_uv");
+   v_out_uv->data.location = VARYING_SLOT_VAR0;
+   nir_def *p = nir_load_var(&vb, v_in_pos);
+   nir_def *uv = nir_load_var(&vb, v_in_uv);
+   nir_store_var(&vb, v_out_pos, nir_vec4(&vb, nir_channel(&vb, p, 0), nir_channel(&vb, p, 1),
+                                          nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)), 0xf);
+   nir_store_var(&vb, v_out_uv, uv, 0x3);
+
+   /* Fragment shader: uv = ubo0.xy + in_uv * ubo0.zw; out = tex2D(t0, s0, uv) */
+   const nir_alu_type dtype = (kind == 1) ? nir_type_uint32 :
+                              (kind == 2) ? nir_type_int32 : nir_type_float32;
+   const struct glsl_type *out_type = (kind == 1) ? glsl_uvec4_type() :
+                                      (kind == 2) ? glsl_ivec4_type() : glsl_vec4_type();
+   nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_opts, "a5xx_blit_fs");
+   fb.shader->info.num_ubos = 1;
+   nir_variable *f_in_uv = nir_variable_create(fb.shader, nir_var_shader_in, glsl_vec2_type(), "in_uv");
+   f_in_uv->data.location = VARYING_SLOT_VAR0;
+   f_in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *f_out = nir_variable_create(fb.shader, nir_var_shader_out, out_type, "out_color");
+   f_out->data.location = FRAG_RESULT_DATA0;
+   nir_def *f_uv = nir_load_var(&fb, f_in_uv);
+   nir_def *uv_rect = nir_load_ubo(&fb, 4, 32, nir_imm_int(&fb, 0), nir_imm_int(&fb, 0),
+                                   .access = ACCESS_CAN_SPECULATE,
+                                   .align_mul = 16, .align_offset = 0,
+                                   .range_base = 0, .range = 16);
+   nir_def *coord = nir_fadd(&fb, nir_fmul(&fb, f_uv, nir_channels(&fb, uv_rect, 0xc)),
+                             nir_channels(&fb, uv_rect, 0x3));
+   nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = dtype;
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&fb, &tex->instr);
+   nir_store_var(&fb, f_out, &tex->def, 0xf);
+
+   struct tu_a5xx_pipeline *bp =
+      static_cast<struct tu_a5xx_pipeline *>(calloc(1, sizeof(*bp)));
+   if (!bp) {
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      return NULL;
+   }
+   bp->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   bp->rast.line_width = 1.0f;
+   bp->rast.clip_halfz = true;
+   bp->blend.rt_count = 1;
+   bp->blend.sample_mask = 0xf;
+   bp->blend.rt[0].write_mask = 0xf;
+
+   if (!a5xx_finish_nir_stage(dev, vb.shader, &bp->vs) ||
+       !a5xx_finish_nir_stage(dev, fb.shader, &bp->fs)) {
+      a5xx_stage_finish(dev, &bp->vs);
+      a5xx_stage_finish(dev, &bp->fs);
+      free(bp);
+      return NULL;
+   }
+   fill_hw_prog(bp);
+   bp->hw_prog.nr_cbufs = 1;
+
+   mtx_lock(&ctx->lock);
+   if (ctx->blit_pipe[kind]) {
+      a5xx_stage_finish(dev, &bp->vs);
+      a5xx_stage_finish(dev, &bp->fs);
+      free(bp);
+      bp = ctx->blit_pipe[kind];
+   } else {
+      ctx->blit_pipe[kind] = bp;
+   }
+   mtx_unlock(&ctx->lock);
+   return bp;
+}
+
+bool
+tu_a5xx_emit_scaled_blit(struct tu_cmd_buffer *cmd,
+                         const struct tu_image *src,
+                         uint32_t slevel, uint32_t slayer, uint64_t saddr_off,
+                         const struct tu_image *dst,
+                         uint32_t dlevel, uint32_t dlayer, uint64_t daddr_off,
+                         int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                         int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                         VkFilter filter)
+{
+   const enum pipe_format spfmt = vk_format_to_pipe_format(src->vk.format);
+   const enum pipe_format dpfmt = vk_format_to_pipe_format(dst->vk.format);
+   if (!tu_a5xx_hw_can_tex_format(spfmt) || !tu_a5xx_hw_can_copy_format(dpfmt))
+      return false;
+
+   const bool src_uint = util_format_is_pure_uint(spfmt);
+   const bool src_sint = util_format_is_pure_sint(spfmt);
+   const bool dst_uint = util_format_is_pure_uint(dpfmt);
+   const bool dst_sint = util_format_is_pure_sint(dpfmt);
+   if ((src_uint != dst_uint) || (src_sint != dst_sint))
+      return false;
+   const int kind = src_uint ? 1 : (src_sint ? 2 : 0);
+
+   if (dx0 == dx1 || dy0 == dy1 || sx0 == sx1 || sy0 == sy1)
+      return true;
+   if (dx1 < dx0) { int32_t t = dx0; dx0 = dx1; dx1 = t; t = sx0; sx0 = sx1; sx1 = t; }
+   if (dy1 < dy0) { int32_t t = dy0; dy0 = dy1; dy1 = t; t = sy0; sy0 = sy1; sy1 = t; }
+
+   uint64_t vb_iova = 0;
+   struct tu_a5xx_pipeline *p = a5xx_get_blit_pipeline(cmd->device, kind, &vb_iova);
+   if (!p || !vb_iova)
+      return false;
+
+   const struct fdl_layout *sl = &src->layout[0];
+   const struct fdl_layout *dl = &dst->layout[0];
+   const uint32_t sw = u_minify(src->vk.extent.width, slevel);
+   const uint32_t sh = u_minify(src->vk.extent.height, slevel);
+   const uint32_t dw_img = u_minify(dst->vk.extent.width, dlevel);
+   const uint32_t dh_img = u_minify(dst->vk.extent.height, dlevel);
+
+   const uint64_t ts = cmd->device->global_bo->iova + offsetof(struct tu6_global, zero_64b);
+   struct tu_cs *cs = &cmd->cs;
+
+   /* Flush previous writes before sampling src. */
+   tu_cs_reserve(cs, A5XX_MAX_FLUSH_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_flush_all(cs->cur, ts);
+
+   /* Window + MRT0 + empty ZS */
+   tu_cs_reserve(cs, A5XX_MAX_WINDOW_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_window(cs->cur, 0, 0,
+                                     dw_img ? dw_img - 1 : 0,
+                                     dh_img ? dh_img - 1 : 0, true);
+
+   struct tu_a5xx_hw_mrt mrts[8] = {};
+   mrts[0].valid = true;
+   mrts[0].format = dpfmt;
+   mrts[0].tile_mode = fdl_tile_mode(dl, dlevel);
+   mrts[0].stride = fdl_pitch(dl, dlevel);
+   mrts[0].layer_stride = dl->slices[dlevel].size0;
+   mrts[0].iova = dst->iova + fdl_surface_offset(dl, dlevel, dlayer) + daddr_off;
+   enum pipe_format rt_fmts[8] = { dpfmt };
+   tu_cs_reserve(cs, A5XX_MAX_MRT_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_mrt(cs->cur, 1, mrts, false);
+
+   struct tu_a5xx_hw_zs zs = {};
+   tu_cs_reserve(cs, A5XX_MAX_ZS_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_zs(cs->cur, &zs);
+
+   /* Program + fixed raster/blend/zsa */
+   tu_cs_reserve(cs, A5XX_MAX_PROGRAM_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_program(cs->cur, &p->hw_prog);
+   tu_cs_reserve(cs, A5XX_MAX_RAST_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_rast(cs->cur, &p->rast, p->hw_prog.max_loc, false);
+   tu_cs_reserve(cs, A5XX_MAX_BLEND_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_blend(cs->cur, &p->blend, rt_fmts);
+   tu_cs_reserve(cs, A5XX_MAX_ZSA_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_zsa(cs->cur, &p->zsa, kind != 0);
+
+   /* Viewport & scissor cover strictly the destination rect */
+   const uint32_t dw = (uint32_t)(dx1 - dx0);
+   const uint32_t dh = (uint32_t)(dy1 - dy0);
+   tu_cs_reserve(cs, A5XX_MAX_VPORT_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_viewport(cs->cur, (float)dx0, (float)dy0,
+                                       (float)dw, (float)dh, 0.0f, 1.0f, false);
+   tu_cs_reserve(cs, A5XX_MAX_SCISSOR_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_scissor(cs->cur, dx0, dy0, dw, dh);
+
+   /* Vertex attributes: in0=pos(vec2@0), in1=uv(vec2@8), stride=16 */
+   struct tu_a5xx_hw_vtx_attr hw_attrs[2] = {};
+   uint32_t hw_attr_count = 0;
+   const struct ir3_shader_variant *vs = p->vs.variant;
+   for (unsigned i = 0; i < vs->inputs_count && hw_attr_count < 2; i++) {
+      if (vs->inputs[i].sysval || !vs->inputs[i].compmask)
+         continue;
+      if (vs->inputs[i].slot == VERT_ATTRIB_GENERIC0) {
+         hw_attrs[hw_attr_count].iova = vb_iova;
+      } else if (vs->inputs[i].slot == VERT_ATTRIB_GENERIC1) {
+         hw_attrs[hw_attr_count].iova = vb_iova + 8;
+      } else {
+         continue;
+      }
+      hw_attrs[hw_attr_count].size = 48;
+      hw_attrs[hw_attr_count].stride = 16;
+      hw_attrs[hw_attr_count].format = PIPE_FORMAT_R32G32_FLOAT;
+      hw_attrs[hw_attr_count].compmask = vs->inputs[i].compmask;
+      hw_attrs[hw_attr_count].regid = vs->inputs[i].regid;
+      hw_attr_count++;
+   }
+   tu_cs_reserve(cs, 16 + hw_attr_count * 10);
+   cs->cur += tu_a5xx_hw_emit_vtx_bufs(cs->cur, hw_attr_count, hw_attrs);
+
+   /* FS UV rect constant (u0, v0, du, dv) */
+   const float uv_rect[4] = {
+      (float)sx0 / (float)sw,
+      (float)sy0 / (float)sh,
+      (float)(sx1 - sx0) / (float)sw,
+      (float)(sy1 - sy0) / (float)sh,
+   };
+   const struct ir3_const_state *fs_cs = &p->fs.const_state;
+   if (fs_cs->ubo_state.num_enabled > 0) {
+      uint32_t regid = fs_cs->ubo_state.range[0].offset / 4;
+      uint32_t uv_u32[4];
+      memcpy(uv_u32, uv_rect, sizeof(uv_u32));
+      tu_cs_reserve(cs, 16);
+      cs->cur += tu_a5xx_hw_emit_const_direct(cs->cur, true, regid, 4, uv_u32);
+   } else if (ir3_const_can_upload(&fs_cs->allocs, IR3_CONST_ALLOC_UBO_PTRS, p->fs.constlen_vec4)) {
+      void *ucpu = NULL; uint64_t uiova = 0;
+      if (a5xx_upload_alloc(cmd->device, 16, 64, &ucpu, &uiova)) {
+         memcpy(ucpu, uv_rect, sizeof(uv_rect));
+         uint32_t off_vec4 = fs_cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
+         tu_cs_reserve(cs, 16);
+         cs->cur += tu_a5xx_hw_emit_const_ptrs(cs->cur, true, off_vec4 * 4, 1, &uiova);
+      }
+   }
+
+   /* Texture & sampler slot 0 (sample strictly slevel!) */
+   const unsigned char id_swiz[4] = {
+      PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W
+   };
+   struct tu_a5xx_hw_tex_view tex = {};
+   tu_a5xx_hw_pack_tex_view(&tex, spfmt, fdl_tile_mode(sl, slevel), 1 /* 2D */,
+                            sw, sh, 1,
+                            fdl_pitch(sl, slevel), sl->pitchalign,
+                            sl->slices[slevel].size0, sl->slices[slevel].size0,
+                            1 /* mip_levels */,
+                            src->iova + fdl_surface_offset(sl, slevel, slayer) + saddr_off,
+                            id_swiz);
+
+   struct tu_a5xx_hw_sampler_desc sd = {};
+   sd.mag_filter = (kind == 0 && filter == VK_FILTER_LINEAR) ? 1 : 0;
+   sd.min_filter = sd.mag_filter;
+   sd.addr_u = 2; /* CLAMP_TO_EDGE */
+   sd.addr_v = 2;
+   sd.addr_w = 2;
+   struct tu_a5xx_hw_sampler samp = {};
+   tu_a5xx_hw_pack_sampler(&samp, &sd);
+
+   tu_cs_reserve(cs, 40);
+   cs->cur += tu_a5xx_hw_emit_tex_state(cs->cur, true, 1, &samp, 0, 1, &tex);
+   tu_cs_reserve(cs, 8);
+   cs->cur += tu_a5xx_hw_emit_tex_counts(cs->cur, 0, 1);
+
+   /* Draw fullscreen triangle & flush so next mip level sees updated pixels */
+   tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS + A5XX_MAX_FLUSH_DWORDS);
+   cs->cur += tu_a5xx_hw_emit_draw(cs->cur, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                                   false, 0, 0, 0, 3, 1, 0, 0, 0xffffffff);
+   cs->cur += tu_a5xx_hw_emit_flush_all(cs->cur, ts);
+   return true;
 }
 
 void

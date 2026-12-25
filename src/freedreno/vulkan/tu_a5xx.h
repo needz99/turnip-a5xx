@@ -49,6 +49,15 @@ VkResult tu_a5xx_image_init(struct tu_device *device,
                             const VkSubresourceLayout *plane_layouts,
                             int id_mode);
 
+bool tu_a5xx_emit_scaled_blit(struct tu_cmd_buffer *cmd,
+                              const struct tu_image *src,
+                              uint32_t slevel, uint32_t slayer, uint64_t saddr_off,
+                              const struct tu_image *dst,
+                              uint32_t dlevel, uint32_t dlayer, uint64_t daddr_off,
+                              int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                              int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                              VkFilter filter);
+
 void tu_a5xx_image_view_init(struct tu_device *device,
                              struct tu_image_view *iview,
                              const VkImageViewCreateInfo *pCreateInfo);

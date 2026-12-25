@@ -1013,14 +1013,12 @@ tu_a5xx_CmdBlitImage2(VkCommandBuffer commandBuffer,
    const enum pipe_format spfmt = vk_format_to_pipe_format(src->vk.format);
    const enum pipe_format dpfmt = vk_format_to_pipe_format(dst->vk.format);
 
-   if (!tu_a5xx_hw_can_copy_format(spfmt) || !tu_a5xx_hw_can_copy_format(dpfmt) ||
-       !a5xx_ok_blit_format_pair(spfmt, dpfmt)) {
-      mesa_loge("tu-a5xx: unsupported CmdBlitImage format pair %s -> %s",
-                util_format_name(spfmt), util_format_name(dpfmt));
-      return;
-   }
+   const bool can_fast_pair =
+      tu_a5xx_hw_can_copy_format(spfmt) &&
+      tu_a5xx_hw_can_copy_format(dpfmt) &&
+      a5xx_ok_blit_format_pair(spfmt, dpfmt);
+   bool did_setup = false;
 
-   a5xx_emit_blit2d_setup(cs);
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkImageBlit2 *reg = &pInfo->pRegions[r];
       const int32_t sx0 = reg->srcOffsets[0].x, sy0 = reg->srcOffsets[0].y, sz0 = reg->srcOffsets[0].z;
@@ -1030,39 +1028,72 @@ tu_a5xx_CmdBlitImage2(VkCommandBuffer commandBuffer,
       const int32_t sw = sx1 - sx0, sh = sy1 - sy0, sd = sz1 - sz0;
       const int32_t dw = dx1 - dx0, dh = dy1 - dy0, dd = dz1 - dz0;
 
-      if (sw <= 0 || sh <= 0 || sd <= 0 || sw != dw || sh != dh || sd != dd) {
-         mesa_loge("tu-a5xx: CmdBlitImage scaling/flip (%dx%dx%d -> %dx%dx%d) not supported yet",
-                   sw, sh, sd, dw, dh, dd);
-         continue;
-      }
-
       const uint32_t slevel = reg->srcSubresource.mipLevel;
       const uint32_t dlevel = reg->dstSubresource.mipLevel;
       const struct fdl_layout *sl = &src->layout[0];
       const struct fdl_layout *dl = &dst->layout[0];
-      const uint32_t stile = fdl_tile_mode(sl, slevel);
-      const uint32_t dtile = fdl_tile_mode(dl, dlevel);
-      const uint32_t spitch = fdl_pitch(sl, slevel);
-      const uint32_t dpitch = fdl_pitch(dl, dlevel);
       const uint32_t sarr = sl->slices[slevel].size0;
       const uint32_t darr = dl->slices[dlevel].size0;
-      const uint32_t slices = MAX2((uint32_t)sd, reg->srcSubresource.layerCount);
 
-      for (uint32_t z = 0; z < slices; z++) {
-         const uint32_t slayer = reg->srcSubresource.baseArrayLayer + (sd > 1 ? 0 : z);
-         const uint32_t dlayer = reg->dstSubresource.baseArrayLayer + (dd > 1 ? 0 : z);
-         const uint64_t saddr = src->iova + a5xx_image_offset(src, 0, slevel, slayer) +
-            (uint64_t)(sd > 1 ? sz0 + (int32_t)z : 0) * sarr;
-         const uint64_t daddr = dst->iova + a5xx_image_offset(dst, 0, dlevel, dlayer) +
-            (uint64_t)(dd > 1 ? dz0 + (int32_t)z : 0) * darr;
+      if (can_fast_pair && sw > 0 && sh > 0 && sd > 0 &&
+          sw == dw && sh == dh && sd == dd) {
+         if (!did_setup) {
+            a5xx_emit_blit2d_setup(cs);
+            did_setup = true;
+         }
+         const uint32_t stile = fdl_tile_mode(sl, slevel);
+         const uint32_t dtile = fdl_tile_mode(dl, dlevel);
+         const uint32_t spitch = fdl_pitch(sl, slevel);
+         const uint32_t dpitch = fdl_pitch(dl, dlevel);
+         const uint32_t slices = MAX2((uint32_t)sd, reg->srcSubresource.layerCount);
 
-         tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
-         cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
-            cs->cur, spfmt, stile, saddr, spitch, sarr,
-            (uint32_t)sx0, (uint32_t)sy0, (uint32_t)(sx1 - 1), (uint32_t)(sy1 - 1),
-            dpfmt, dtile, daddr, dpitch, darr,
-            (uint32_t)dx0, (uint32_t)dy0, (uint32_t)(dx1 - 1), (uint32_t)(dy1 - 1));
+         for (uint32_t z = 0; z < slices; z++) {
+            const uint32_t slayer = reg->srcSubresource.baseArrayLayer + (sd > 1 ? 0 : z);
+            const uint32_t dlayer = reg->dstSubresource.baseArrayLayer + (dd > 1 ? 0 : z);
+            const uint64_t saddr = src->iova + a5xx_image_offset(src, 0, slevel, slayer) +
+               (uint64_t)(sd > 1 ? sz0 + (int32_t)z : 0) * sarr;
+            const uint64_t daddr = dst->iova + a5xx_image_offset(dst, 0, dlevel, dlayer) +
+               (uint64_t)(dd > 1 ? dz0 + (int32_t)z : 0) * darr;
+
+            tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+            cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+               cs->cur, spfmt, stile, saddr, spitch, sarr,
+               (uint32_t)sx0, (uint32_t)sy0, (uint32_t)(sx1 - 1), (uint32_t)(sy1 - 1),
+               dpfmt, dtile, daddr, dpitch, darr,
+               (uint32_t)dx0, (uint32_t)dy0, (uint32_t)(dx1 - 1), (uint32_t)(dy1 - 1));
+         }
+         continue;
       }
+
+      /* Scaled, flipped, or cross-format color blit via internal shader pass. */
+      const int32_t abs_sd = sd < 0 ? -sd : sd;
+      const int32_t abs_dd = dd < 0 ? -dd : dd;
+      if (abs_sd == abs_dd && abs_sd > 0 &&
+          (reg->srcSubresource.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)) {
+         did_setup = false;
+         const uint32_t slices = MAX2((uint32_t)abs_sd, reg->srcSubresource.layerCount);
+         for (uint32_t z = 0; z < slices; z++) {
+            const uint32_t slayer = reg->srcSubresource.baseArrayLayer + (abs_sd > 1 ? 0 : z);
+            const uint32_t dlayer = reg->dstSubresource.baseArrayLayer + (abs_dd > 1 ? 0 : z);
+            const int32_t sz = (sd >= 0 ? sz0 + (int32_t)z : sz0 - 1 - (int32_t)z);
+            const int32_t dz = (dd >= 0 ? dz0 + (int32_t)z : dz0 - 1 - (int32_t)z);
+            const uint64_t soff = (uint64_t)(abs_sd > 1 ? sz : 0) * sarr;
+            const uint64_t doff = (uint64_t)(abs_dd > 1 ? dz : 0) * darr;
+            if (!tu_a5xx_emit_scaled_blit(cmd, src, slevel, slayer, soff,
+                                          dst, dlevel, dlayer, doff,
+                                          sx0, sy0, sx1, sy1,
+                                          dx0, dy0, dx1, dy1, pInfo->filter)) {
+               mesa_loge("tu-a5xx: unsupported scaled CmdBlitImage %s -> %s",
+                         util_format_name(spfmt), util_format_name(dpfmt));
+               break;
+            }
+         }
+         continue;
+      }
+
+      mesa_loge("tu-a5xx: unsupported CmdBlitImage (%s -> %s, %dx%dx%d -> %dx%dx%d)",
+                util_format_name(spfmt), util_format_name(dpfmt),
+                sw, sh, sd, dw, dh, dd);
    }
 }
 

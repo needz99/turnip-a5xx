@@ -266,6 +266,7 @@ uint32_t tu_a5xx_hw_clear_ds_rect(uint32_t *out,
 uint32_t tu_a5xx_hw_blit2d_setup(uint32_t *out);
 bool tu_a5xx_hw_can_blit2d_cpp(uint32_t cpp);
 bool tu_a5xx_hw_can_copy_format(enum pipe_format pfmt);
+bool tu_a5xx_hw_can_tex_format(enum pipe_format pfmt);
 
 uint32_t tu_a5xx_hw_blit2d_copy_raw(uint32_t *out,
                                     uint32_t cpp,

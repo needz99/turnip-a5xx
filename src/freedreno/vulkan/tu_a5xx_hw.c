@@ -897,6 +897,12 @@ tu_a5xx_hw_can_copy_format(enum pipe_format pfmt)
    return a5xx_pipe2color(pfmt) != RB5_NONE;
 }
 
+bool
+tu_a5xx_hw_can_tex_format(enum pipe_format pfmt)
+{
+   return a5xx_pipe2tex(pfmt) != TFMT5_NONE;
+}
+
 uint32_t
 tu_a5xx_hw_blit2d_copy_raw(uint32_t *out,
                            uint32_t cpp,
