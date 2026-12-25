@@ -421,7 +421,7 @@ uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
 #define A5XX_MAX_RENDERPREP_DWORDS     224
 #define A5XX_MAX_GMEM_CLEAR_DWORDS      64
 #define A5XX_MAX_GMEM2MEM_DWORDS       192
-#define A5XX_MAX_TILE_FINI_DWORDS       48
+#define A5XX_MAX_TILE_FINI_DWORDS       64
 
 struct tu_a5xx_hw_vsc_pipe {
    uint16_t x, y, w, h;
@@ -532,6 +532,8 @@ uint32_t tu_a5xx_hw_emit_gmem_clear_color(uint32_t *out,
                                           uint64_t ts_iova);
 
 uint32_t tu_a5xx_hw_emit_gmem_clear_ds(uint32_t *out,
+                                       const struct tu_a5xx_hw_gmem_layout *gmem,
+                                       const struct tu_a5xx_hw_mrt *mrt0,
                                        enum pipe_format pfmt,
                                        bool clear_depth,
                                        bool clear_stencil,

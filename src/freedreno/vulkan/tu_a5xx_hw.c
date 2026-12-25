@@ -882,6 +882,8 @@ uint32_t
 tu_a5xx_hw_blit2d_setup(uint32_t *out)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
+   emit_wfi(&b);
+   emit_reg(&b, REG_A5XX_RB_CCU_CNTL, 0x10000000);
    emit_reg(&b, REG_A5XX_RB_RENDER_CNTL, 0x00000008);
    emit_reg(&b, REG_A5XX_RB_2D_BLIT_CNTL, 0x86000000);
    emit_reg(&b, REG_A5XX_GRAS_2D_BLIT_CNTL, 0x86000000);
@@ -2733,6 +2735,7 @@ tu_a5xx_hw_gmem_zs_fmt_ok(enum pipe_format pfmt)
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z32_FLOAT:
       return true;
    default:
       return false;
@@ -3250,8 +3253,66 @@ tu_a5xx_hw_emit_gmem_clear_color(uint32_t *out,
    return (uint32_t)(b.cur - b.start);
 }
 
+static void
+emit_mrt_slot_impl(struct a5xx_buf *b,
+                   uint32_t i,
+                   const struct tu_a5xx_hw_mrt *buf,
+                   const struct tu_a5xx_hw_gmem_layout *gmem)
+{
+   enum a5xx_color_fmt fmt = 0;
+   enum a5xx_tile_mode tile_mode = gmem ? TILE5_2 : TILE5_LINEAR;
+   enum a3xx_color_swap swap = WZYX;
+   bool srgb = false, sint = false, is_uint = false;
+   uint32_t stride = 0, size = 0;
+   uint64_t addr = 0;
+
+   if (buf && buf->valid) {
+      fmt = a5xx_pipe2color(buf->format);
+      srgb = util_format_is_srgb(buf->format);
+      sint = util_format_is_pure_sint(buf->format);
+      is_uint = util_format_is_pure_uint(buf->format);
+      if (gmem) {
+         tile_mode = TILE5_2;
+         swap = buf->tile_mode ? WZYX : a5xx_pipe2swap(buf->format);
+         stride = gmem->bin_w * gmem->cbuf_cpp[i];
+         size = stride * gmem->bin_h;
+         addr = gmem->cbuf_base[i];
+      } else {
+         tile_mode = (enum a5xx_tile_mode)buf->tile_mode;
+         swap = tile_mode ? WZYX : a5xx_pipe2swap(buf->format);
+         stride = buf->stride;
+         size = buf->layer_stride;
+         addr = buf->iova;
+      }
+   }
+
+   emit_pkt4(b, REG_A5XX_RB_MRT_BUF_INFO(i), 5);
+   emit(b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(fmt) |
+           A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(tile_mode) |
+           A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(swap) |
+           COND(gmem != NULL, 0x800) |
+           COND(srgb, A5XX_RB_MRT_BUF_INFO_COLOR_SRGB));
+   emit(b, A5XX_RB_MRT_PITCH(stride));
+   emit(b, A5XX_RB_MRT_ARRAY_PITCH(size));
+   emit_qw(b, addr);
+
+   emit_reg(b, REG_A5XX_SP_FS_MRT_REG(i),
+            A5XX_SP_FS_MRT_REG_COLOR_FORMAT(fmt) |
+            COND(sint, A5XX_SP_FS_MRT_REG_COLOR_SINT) |
+            COND(is_uint, A5XX_SP_FS_MRT_REG_COLOR_UINT) |
+            COND(srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
+
+   emit_pkt4(b, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
+   emit(b, 0x0);
+   emit(b, 0x0);
+   emit(b, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
+   emit(b, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
+}
+
 uint32_t
 tu_a5xx_hw_emit_gmem_clear_ds(uint32_t *out,
+                              const struct tu_a5xx_hw_gmem_layout *gmem,
+                              const struct tu_a5xx_hw_mrt *mrt0,
                               enum pipe_format pfmt,
                               bool clear_depth,
                               bool clear_stencil,
@@ -3259,6 +3320,46 @@ tu_a5xx_hw_emit_gmem_clear_ds(uint32_t *out,
                               uint8_t stencil,
                               uint64_t ts_iova)
 {
+   if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
+      if (!clear_depth)
+         return 0;
+      /* A5xx BLIT_ZS fast-clear rejects DEPTH5_32; alias zsbuf in GMEM as
+       * RB5_R32_FLOAT MRT0 (TILE5_2), clear it, invalidate depth CCU, then
+       * restore MRT0.
+       */
+      struct a5xx_buf b = { .start = out, .cur = out };
+      const uint32_t stride = gmem->bin_w * 4;
+      const uint32_t size = stride * gmem->bin_h;
+      const float d = (float)depth;
+      uint32_t bits = 0;
+      memcpy(&bits, &d, sizeof(bits));
+
+      emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
+      emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(RB5_R32_FLOAT) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(TILE5_2) |
+               A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX) |
+               0x800);
+      emit(&b, A5XX_RB_MRT_PITCH(stride));
+      emit(&b, A5XX_RB_MRT_ARRAY_PITCH(size));
+      emit_qw(&b, gmem->zsbuf_base);
+
+      emit_reg(&b, REG_A5XX_SP_FS_MRT_REG(0),
+               A5XX_SP_FS_MRT_REG_COLOR_FORMAT(RB5_R32_FLOAT));
+      emit_pkt4(&b, REG_A5XX_RB_MRT_FLAG_BUFFER(0), 4);
+      emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0); emit(&b, 0x0);
+
+      emit_reg(&b, REG_A5XX_RB_BLIT_CNTL, A5XX_RB_BLIT_CNTL_BUF(BLIT_MRT0));
+      emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL,
+               A5XX_RB_CLEAR_CNTL_FAST_CLEAR | A5XX_RB_CLEAR_CNTL_MASK(0xf));
+      emit_pkt4(&b, REG_A5XX_RB_CLEAR_COLOR_DW0, 4);
+      emit(&b, bits); emit(&b, 0); emit(&b, 0); emit(&b, 0);
+      emit_event(&b, CCU_RESOLVE, ts_iova, true);
+      emit_event(&b, PC_CCU_INVALIDATE_DEPTH, ts_iova, false);
+
+      emit_mrt_slot_impl(&b, 0, mrt0, gmem);
+      return (uint32_t)(b.cur - b.start);
+   }
+
    uint32_t mask = 0;
    if (clear_depth)
       mask |= 0x1;
@@ -3343,9 +3444,14 @@ tu_a5xx_hw_emit_tile_fini(uint32_t *out, uint64_t ts_iova)
    emit_pkt7(&b, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    emit(&b, 0x0);
    emit_lrz_flush(&b, ts_iova);
+   emit_wfi(&b);
+   emit_event(&b, CACHE_FLUSH_TS, ts_iova, true);
    emit_event(&b, PC_CCU_INVALIDATE_COLOR, ts_iova, false);
    emit_event(&b, PC_CCU_INVALIDATE_DEPTH, ts_iova, false);
    emit_cache_flush(&b);
    emit_render_mode(&b, BYPASS);
+   emit_wfi(&b);
+   emit_reg(&b, REG_A5XX_RB_CCU_CNTL, 0x10000000);
+   emit_reg(&b, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_BYPASS);
    return (uint32_t)(b.cur - b.start);
 }

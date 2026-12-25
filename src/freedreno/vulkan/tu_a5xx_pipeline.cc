@@ -1652,9 +1652,10 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
                cs->cur, i, cst->rp_rt_fmts[i], cst->rp_clear_color_vals[i], ts);
          }
          if (cst->rp_zs.valid && (cst->rp_clear_depth || cst->rp_clear_stencil)) {
-            tu_cs_reserve(cs, A5XX_MAX_GMEM_CLEAR_DWORDS);
+            tu_cs_reserve(cs, A5XX_MAX_GMEM_CLEAR_DWORDS + 32);
             cs->cur += tu_a5xx_hw_emit_gmem_clear_ds(
-               cs->cur, cst->rp_zs.format, cst->rp_clear_depth,
+               cs->cur, gmem, cst->rp_nr_cbufs ? &cst->rp_mrts[0] : NULL,
+               cst->rp_zs.format, cst->rp_clear_depth,
                cst->rp_clear_stencil, cst->rp_clear_depth_val,
                cst->rp_clear_stencil_val, ts);
          }
