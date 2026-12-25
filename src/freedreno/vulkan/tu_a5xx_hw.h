@@ -292,6 +292,9 @@ uint32_t tu_a5xx_hw_mem_to_mem(uint32_t *out,
                                uint32_t dwords);
 
 uint32_t tu_a5xx_hw_wfi(uint32_t *out);
+uint32_t tu_a5xx_hw_fill_mem(uint32_t *out, uint64_t dst, uint32_t data, uint32_t dwords);
+uint32_t tu_a5xx_hw_write_mem(uint32_t *out, uint64_t dst, const uint32_t *data, uint32_t dwords);
+uint32_t tu_a5xx_hw_wait_mem_writes(uint32_t *out);
 
 /* Graphics pipeline & draw emitters (Milestone 3). */
 uint32_t tu_a5xx_hw_emit_window(uint32_t *out,
@@ -404,6 +407,14 @@ uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
 
 #define A5XX_MAX_CS_PROGRAM_DWORDS 128
 #define A5XX_MAX_CS_DISPATCH_DWORDS 32
+
+uint32_t tu_a5xx_hw_emit_draw_indirect(uint32_t *out,
+                                      uint32_t vk_topology,
+                                      bool indexed,
+                                      uint32_t index_size,
+                                      uint64_t index_iova,
+                                      uint32_t max_indices,
+                                      uint64_t indirect_iova);
 
 struct tu_a5xx_hw_stage_cs {
    uint64_t iova;

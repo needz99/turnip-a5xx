@@ -947,6 +947,37 @@ tu_a5xx_hw_mem_to_mem(uint32_t *out,
 }
 
 uint32_t
+tu_a5xx_hw_fill_mem(uint32_t *out, uint64_t dst, uint32_t data, uint32_t dwords)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt7(&b, CP_MEM_WRITE, 2 + dwords);
+   emit_qw(&b, dst);
+   for (uint32_t i = 0; i < dwords; i++)
+      emit(&b, data);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_write_mem(uint32_t *out, uint64_t dst, const uint32_t *data, uint32_t dwords)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt7(&b, CP_MEM_WRITE, 2 + dwords);
+   emit_qw(&b, dst);
+   for (uint32_t i = 0; i < dwords; i++)
+      emit(&b, data[i]);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_wait_mem_writes(uint32_t *out)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt7(&b, CP_WAIT_MEM_WRITES, 0);
+   emit_wfi(&b);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
 tu_a5xx_hw_wfi(uint32_t *out)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
@@ -2149,6 +2180,44 @@ tu_a5xx_hw_emit_draw(uint32_t *out,
       emit(&b, max_indices);
    }
 
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_draw_indirect(uint32_t *out,
+                              uint32_t vk_topology,
+                              bool indexed,
+                              uint32_t index_size,
+                              uint64_t index_iova,
+                              uint32_t max_indices,
+                              uint64_t indirect_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum pc_di_primtype prim = vk_topo_to_a5xx(vk_topology);
+
+   emit_pkt7(&b, CP_SET_VISIBILITY_OVERRIDE, 1);
+   emit(&b, 0x1);
+
+   if (indexed) {
+      const enum a4xx_index_size idx_type =
+         (index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT;
+      emit_pkt7(&b, CP_DRAW_INDX_INDIRECT, 6);
+      emit(&b, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
+               CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
+               CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(idx_type) |
+               CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY));
+      emit_qw(&b, index_iova);
+      emit(&b, A5XX_CP_DRAW_INDX_INDIRECT_3_MAX_INDICES(max_indices));
+      emit_qw(&b, indirect_iova);
+   } else {
+      emit_pkt7(&b, CP_DRAW_INDIRECT, 3);
+      emit(&b, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
+               CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+               CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY));
+      emit_qw(&b, indirect_iova);
+   }
+
+   emit_wfi(&b);
    return (uint32_t)(b.cur - b.start);
 }
 

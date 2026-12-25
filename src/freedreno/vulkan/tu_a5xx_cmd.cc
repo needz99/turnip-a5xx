@@ -918,6 +918,184 @@ tu_a5xx_CmdCopyImage(VkCommandBuffer commandBuffer,
    }
 }
 
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdFillBuffer(VkCommandBuffer commandBuffer,
+                      VkBuffer dstBuffer,
+                      VkDeviceSize dstOffset,
+                      VkDeviceSize size,
+                      uint32_t data)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, dst, dstBuffer);
+   struct tu_cs *cs = &cmd->cs;
+   const uint64_t fill_bytes =
+      (size == VK_WHOLE_SIZE) ? (dst->vk.size - dstOffset) : size;
+   uint32_t remaining = (uint32_t)(fill_bytes / 4);
+   uint64_t addr = dst->vk.device_address + dstOffset;
+
+   while (remaining > 0) {
+      const uint32_t chunk = MIN2(remaining, 256u);
+      tu_cs_reserve(cs, 4 + chunk);
+      cs->cur += tu_a5xx_hw_fill_mem(cs->cur, addr, data, chunk);
+      addr += (uint64_t)chunk * 4;
+      remaining -= chunk;
+   }
+   tu_cs_reserve(cs, 4);
+   cs->cur += tu_a5xx_hw_wait_mem_writes(cs->cur);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+                        VkBuffer dstBuffer,
+                        VkDeviceSize dstOffset,
+                        VkDeviceSize dataSize,
+                        const void *pData)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, dst, dstBuffer);
+   struct tu_cs *cs = &cmd->cs;
+   const uint32_t *words = static_cast<const uint32_t *>(pData);
+   uint32_t remaining = (uint32_t)(dataSize / 4);
+   uint64_t addr = dst->vk.device_address + dstOffset;
+
+   while (remaining > 0) {
+      const uint32_t chunk = MIN2(remaining, 256u);
+      tu_cs_reserve(cs, 4 + chunk);
+      cs->cur += tu_a5xx_hw_write_mem(cs->cur, addr, words, chunk);
+      addr += (uint64_t)chunk * 4;
+      words += chunk;
+      remaining -= chunk;
+   }
+   tu_cs_reserve(cs, 4);
+   cs->cur += tu_a5xx_hw_wait_mem_writes(cs->cur);
+}
+
+static bool
+a5xx_ok_blit_format_pair(enum pipe_format src, enum pipe_format dst)
+{
+   if (src == dst)
+      return true;
+   const struct util_format_description *sd = util_format_description(src);
+   const struct util_format_description *dd = util_format_description(dst);
+   if (util_format_get_blocksize(src) > 4 || util_format_get_blocksize(dst) > 4)
+      return false;
+   if (sd->layout != UTIL_FORMAT_LAYOUT_PLAIN || dd->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+   if (sd->colorspace != dd->colorspace)
+      return false;
+   if (util_format_has_alpha(dst) && !util_format_has_alpha(src))
+      return false;
+   for (unsigned i = 0; i < 4; i++) {
+      const struct util_format_channel_description *sc = &sd->channel[i];
+      const struct util_format_channel_description *dc = &dd->channel[i];
+      if (!sc->size || !dc->size)
+         continue;
+      if (sc->size != dc->size || sc->type != dc->type ||
+          sc->normalized != dc->normalized || sc->pure_integer != dc->pure_integer)
+         return false;
+      if (sd->swizzle[i] != dd->swizzle[i])
+         return false;
+   }
+   return true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdBlitImage2(VkCommandBuffer commandBuffer,
+                      const VkBlitImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(tu_image, dst, pInfo->dstImage);
+   struct tu_cs *cs = &cmd->cs;
+   const enum pipe_format spfmt = vk_format_to_pipe_format(src->vk.format);
+   const enum pipe_format dpfmt = vk_format_to_pipe_format(dst->vk.format);
+
+   if (!tu_a5xx_hw_can_copy_format(spfmt) || !tu_a5xx_hw_can_copy_format(dpfmt) ||
+       !a5xx_ok_blit_format_pair(spfmt, dpfmt)) {
+      mesa_loge("tu-a5xx: unsupported CmdBlitImage format pair %s -> %s",
+                util_format_name(spfmt), util_format_name(dpfmt));
+      return;
+   }
+
+   a5xx_emit_blit2d_setup(cs);
+   for (uint32_t r = 0; r < pInfo->regionCount; r++) {
+      const VkImageBlit2 *reg = &pInfo->pRegions[r];
+      const int32_t sx0 = reg->srcOffsets[0].x, sy0 = reg->srcOffsets[0].y, sz0 = reg->srcOffsets[0].z;
+      const int32_t sx1 = reg->srcOffsets[1].x, sy1 = reg->srcOffsets[1].y, sz1 = reg->srcOffsets[1].z;
+      const int32_t dx0 = reg->dstOffsets[0].x, dy0 = reg->dstOffsets[0].y, dz0 = reg->dstOffsets[0].z;
+      const int32_t dx1 = reg->dstOffsets[1].x, dy1 = reg->dstOffsets[1].y, dz1 = reg->dstOffsets[1].z;
+      const int32_t sw = sx1 - sx0, sh = sy1 - sy0, sd = sz1 - sz0;
+      const int32_t dw = dx1 - dx0, dh = dy1 - dy0, dd = dz1 - dz0;
+
+      if (sw <= 0 || sh <= 0 || sd <= 0 || sw != dw || sh != dh || sd != dd) {
+         mesa_loge("tu-a5xx: CmdBlitImage scaling/flip (%dx%dx%d -> %dx%dx%d) not supported yet",
+                   sw, sh, sd, dw, dh, dd);
+         continue;
+      }
+
+      const uint32_t slevel = reg->srcSubresource.mipLevel;
+      const uint32_t dlevel = reg->dstSubresource.mipLevel;
+      const struct fdl_layout *sl = &src->layout[0];
+      const struct fdl_layout *dl = &dst->layout[0];
+      const uint32_t stile = fdl_tile_mode(sl, slevel);
+      const uint32_t dtile = fdl_tile_mode(dl, dlevel);
+      const uint32_t spitch = fdl_pitch(sl, slevel);
+      const uint32_t dpitch = fdl_pitch(dl, dlevel);
+      const uint32_t sarr = sl->slices[slevel].size0;
+      const uint32_t darr = dl->slices[dlevel].size0;
+      const uint32_t slices = MAX2((uint32_t)sd, reg->srcSubresource.layerCount);
+
+      for (uint32_t z = 0; z < slices; z++) {
+         const uint32_t slayer = reg->srcSubresource.baseArrayLayer + (sd > 1 ? 0 : z);
+         const uint32_t dlayer = reg->dstSubresource.baseArrayLayer + (dd > 1 ? 0 : z);
+         const uint64_t saddr = src->iova + a5xx_image_offset(src, 0, slevel, slayer) +
+            (uint64_t)(sd > 1 ? sz0 + (int32_t)z : 0) * sarr;
+         const uint64_t daddr = dst->iova + a5xx_image_offset(dst, 0, dlevel, dlayer) +
+            (uint64_t)(dd > 1 ? dz0 + (int32_t)z : 0) * darr;
+
+         tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+         cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+            cs->cur, spfmt, stile, saddr, spitch, sarr,
+            (uint32_t)sx0, (uint32_t)sy0, (uint32_t)(sx1 - 1), (uint32_t)(sy1 - 1),
+            dpfmt, dtile, daddr, dpitch, darr,
+            (uint32_t)dx0, (uint32_t)dy0, (uint32_t)(dx1 - 1), (uint32_t)(dy1 - 1));
+      }
+   }
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdBlitImage(VkCommandBuffer commandBuffer,
+                     VkImage srcImage,
+                     VkImageLayout srcImageLayout,
+                     VkImage dstImage,
+                     VkImageLayout dstImageLayout,
+                     uint32_t regionCount,
+                     const VkImageBlit *pRegions,
+                     VkFilter filter)
+{
+   for (uint32_t r = 0; r < regionCount; r++) {
+      VkImageBlit2 reg2 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = pRegions[r].srcSubresource,
+         .srcOffsets = { pRegions[r].srcOffsets[0], pRegions[r].srcOffsets[1] },
+         .dstSubresource = pRegions[r].dstSubresource,
+         .dstOffsets = { pRegions[r].dstOffsets[0], pRegions[r].dstOffsets[1] },
+      };
+      VkBlitImageInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+         .srcImage = srcImage,
+         .srcImageLayout = srcImageLayout,
+         .dstImage = dstImage,
+         .dstImageLayout = dstImageLayout,
+         .regionCount = 1,
+         .pRegions = &reg2,
+         .filter = filter,
+      };
+      tu_a5xx_CmdBlitImage2(commandBuffer, &info);
+   }
+}
+
 static VKAPI_ATTR void VKAPI_CALL
 tu_a5xx_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
@@ -960,5 +1138,10 @@ tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdCopyBufferToImage = tu_a5xx_CmdCopyBufferToImage;
    dt->CmdCopyBufferToImage2 = tu_a5xx_CmdCopyBufferToImage2;
    dt->CmdCopyBufferToImage2KHR = tu_a5xx_CmdCopyBufferToImage2;
+   dt->CmdFillBuffer = tu_a5xx_CmdFillBuffer;
+   dt->CmdUpdateBuffer = tu_a5xx_CmdUpdateBuffer;
+   dt->CmdBlitImage = tu_a5xx_CmdBlitImage;
+   dt->CmdBlitImage2 = tu_a5xx_CmdBlitImage2;
+   dt->CmdBlitImage2KHR = tu_a5xx_CmdBlitImage2;
    tu_a5xx_install_pipeline_entrypoints(dt);
 }

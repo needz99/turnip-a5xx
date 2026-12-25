@@ -220,6 +220,7 @@ struct tu_a5xx_upload_chunk {
 struct tu_a5xx_dev_ctx {
    mtx_t lock;
    struct list_head uploads;
+   uint64_t cs_ts_iova;
 };
 
 struct tu_a5xx_cmd_state {
@@ -641,6 +642,18 @@ a5xx_compile_stage(struct tu_device *dev,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      auto shared_info = [](const struct glsl_type *type, unsigned *size, unsigned *align) {
+         unsigned comp_size = glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
+         unsigned length = glsl_get_vector_elements(type);
+         *size = comp_size * length;
+         *align = comp_size;
+      };
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+               nir_var_mem_shared, shared_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+   }
 
    struct a5xx_lower_desc_ctx dctx = { .layout = layout };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a5xx_lower_desc_intr,
@@ -1123,7 +1136,11 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
                       uint32_t instance_count,
                       uint32_t first_vertex_or_index,
                       int32_t vertex_offset,
-                      uint32_t first_instance)
+                      uint32_t first_instance,
+                      bool indirect = false,
+                      uint64_t indirect_iova = 0,
+                      uint32_t draw_count = 1,
+                      uint32_t stride = 0)
 {
    struct tu_a5xx_cmd_state *cst = a5xx_get_cmd_state(cmd, false);
    if (!cst || !cst->pipeline || !cmd->state.subpass || !cmd->state.framebuffer)
@@ -1338,17 +1355,26 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    uint64_t idx_iova = 0;
    uint32_t max_indices = 0;
    if (indexed && cst->ib) {
-      uint64_t off = cst->ib_offset + (uint64_t)first_vertex_or_index * cst->ib_size;
+      uint64_t off = cst->ib_offset + (indirect ? 0 : (uint64_t)first_vertex_or_index * cst->ib_size);
       idx_iova = cst->ib->vk.device_address + off;
       max_indices = cst->ib->vk.size > cst->ib_offset
          ? (uint32_t)((cst->ib->vk.size - cst->ib_offset) / cst->ib_size)
          : 0;
    }
-   tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS);
-   cs->cur += tu_a5xx_hw_emit_draw(cs->cur, p->topology, indexed, cst->ib_size,
-                                   idx_iova, max_indices, count, instance_count,
-                                   indexed ? vertex_offset : (int32_t)first_vertex_or_index,
-                                   first_instance, 0xffffffff);
+   if (indirect) {
+      for (uint32_t i = 0; i < draw_count; i++) {
+         tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS + 8);
+         cs->cur += tu_a5xx_hw_emit_draw_indirect(
+            cs->cur, p->topology, indexed, cst->ib_size, idx_iova, max_indices,
+            indirect_iova + (uint64_t)i * stride);
+      }
+   } else {
+      tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS);
+      cs->cur += tu_a5xx_hw_emit_draw(cs->cur, p->topology, indexed, cst->ib_size,
+                                      idx_iova, max_indices, count, instance_count,
+                                      indexed ? vertex_offset : (int32_t)first_vertex_or_index,
+                                      first_instance, 0xffffffff);
+   }
 }
 
 /* ---- Vulkan entrypoints ---- */
@@ -2319,16 +2345,55 @@ tu_a5xx_CmdDrawIndexed(VkCommandBuffer _cmd,
                          firstIndex, vertexOffset, firstInstance);
 }
 
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdDrawIndirect(VkCommandBuffer _cmd,
+                        VkBuffer _buffer,
+                        VkDeviceSize offset,
+                        uint32_t drawCount,
+                        uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   if (!drawCount || !buf)
+      return;
+   a5xx_emit_draw_common(cmd, false, 0, 1, 0, 0, 0,
+                         true, buf->vk.device_address + offset, drawCount, stride);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdDrawIndexedIndirect(VkCommandBuffer _cmd,
+                               VkBuffer _buffer,
+                               VkDeviceSize offset,
+                               uint32_t drawCount,
+                               uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   if (!drawCount || !buf)
+      return;
+   a5xx_emit_draw_common(cmd, true, 0, 1, 0, 0, 0,
+                         true, buf->vk.device_address + offset, drawCount, stride);
+}
+
 
 /* ---- Milestone 4: Compute pipeline & dispatch ---- */
 
 static uint64_t
 a5xx_cs_ts_iova(struct tu_device *dev)
 {
-   void *cpu = NULL;
-   uint64_t iova = 0;
-   a5xx_upload_alloc(dev, 64, 64, &cpu, &iova);
-   return iova;
+   struct tu_a5xx_dev_ctx *ctx = a5xx_get_dev_ctx(dev);
+   if (!ctx->cs_ts_iova) {
+      void *cpu = NULL;
+      uint64_t iova = 0;
+      if (a5xx_upload_alloc(dev, 64, 64, &cpu, &iova)) {
+         memset(cpu, 0, 64);
+         mtx_lock(&ctx->lock);
+         if (!ctx->cs_ts_iova)
+            ctx->cs_ts_iova = iova;
+         mtx_unlock(&ctx->lock);
+      }
+   }
+   return ctx->cs_ts_iova;
 }
 
 static VkResult
@@ -2789,6 +2854,8 @@ tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdSetStencilReference = tu_a5xx_CmdSetStencilReference;
    dt->CmdDraw = tu_a5xx_CmdDraw;
    dt->CmdDrawIndexed = tu_a5xx_CmdDrawIndexed;
+   dt->CmdDrawIndirect = tu_a5xx_CmdDrawIndirect;
+   dt->CmdDrawIndexedIndirect = tu_a5xx_CmdDrawIndexedIndirect;
    dt->CreateComputePipelines = tu_a5xx_CreateComputePipelines;
    dt->CmdDispatch = tu_a5xx_CmdDispatch;
    dt->CmdDispatchIndirect = tu_a5xx_CmdDispatchIndirect;
