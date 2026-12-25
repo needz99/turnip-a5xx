@@ -758,7 +758,10 @@ tu_a5xx_hw_clear_color_rect(uint32_t *out,
    const bool is_uint = util_format_is_pure_uint(pfmt);
 
    union util_color uc;
-   a5xx_pack_clear_color(pfmt, swap, color_u32, &uc);
+   /* Match fd5_draw.c: always pre-swap with a5xx_pipe2swap(pfmt) so uc holds
+    * canonical WZYX channel order regardless of tile_mode. RB_MRT_BUF_INFO's
+    * COLOR_SWAP then applies WXYZ for linear or WZYX for tiled surfaces. */
+   a5xx_pack_clear_color(pfmt, a5xx_pipe2swap(pfmt), color_u32, &uc);
 
    struct a5xx_buf b = { .start = out, .cur = out };
    emit_bypass_window_impl(&b, x1, y1, x2, y2, false);
@@ -913,6 +916,28 @@ bool
 tu_a5xx_hw_can_tex_format(enum pipe_format pfmt)
 {
    return a5xx_pipe2tex(pfmt) != TFMT5_NONE;
+}
+
+bool
+tu_a5xx_hw_can_tile_format(enum pipe_format pfmt)
+{
+   if (util_format_is_depth_or_stencil(pfmt) || util_format_is_compressed(pfmt))
+      return false;
+   if (util_format_get_blockwidth(pfmt) != 1 || util_format_get_blockheight(pfmt) != 1)
+      return false;
+   if (!util_is_power_of_two_nonzero(util_format_get_blocksize(pfmt)))
+      return false;
+   /* Match fd5_blitter.c::ok_format() exclusions for TILE5_3. */
+   switch (pfmt) {
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+      return false;
+   default:
+      break;
+   }
+   return a5xx_pipe2color(pfmt) != RB5_NONE && a5xx_pipe2tex(pfmt) != TFMT5_NONE;
 }
 
 uint32_t
@@ -2099,7 +2124,17 @@ tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
 
    const struct util_format_description *desc = util_format_description(pfmt);
    unsigned char rswiz[4];
-   util_format_compose_swizzles(desc->swizzle, swiz, rswiz);
+   if (tile_mode_u32 != 0 && pfmt != PIPE_FORMAT_X24S8_UINT &&
+       a5xx_pipe2swap(pfmt) != WZYX) {
+      /* Tiled RB/BLIT2D resolves ignore COLOR_SWAP and store canonical WZYX. */
+      const unsigned char tiled_swiz[4] = {
+         PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
+         util_format_has_alpha(pfmt) ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_1,
+      };
+      util_format_compose_swizzles(tiled_swiz, swiz, rswiz);
+   } else {
+      util_format_compose_swizzles(desc->swizzle, swiz, rswiz);
+   }
 
    enum a5xx_tex_type ttype = A5XX_TEX_2D;
    switch (tex_type) {
@@ -3391,6 +3426,7 @@ emit_gmem2mem_surf(struct a5xx_buf *b,
                    uint64_t sysmem_iova,
                    uint32_t pitch,
                    uint32_t layer_stride,
+                   bool tiled,
                    enum a5xx_blit_buf buf,
                    uint64_t ts_iova)
 {
@@ -3401,7 +3437,7 @@ emit_gmem2mem_surf(struct a5xx_buf *b,
    emit(b, 0x0);
 
    emit_pkt4(b, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
-   emit(b, 0x00000004); /* linear dst */
+   emit(b, 0x00000004 | COND(tiled, A5XX_RB_RESOLVE_CNTL_3_TILED));
    emit_qw(b, sysmem_iova);
    emit(b, A5XX_RB_BLIT_DST_PITCH(pitch));
    emit(b, A5XX_RB_BLIT_DST_ARRAY_PITCH(layer_stride));
@@ -3426,12 +3462,13 @@ tu_a5xx_hw_emit_gmem2mem(uint32_t *out,
 
    if (store_zs && zs && zs->valid) {
       emit_gmem2mem_surf(&b, zs->iova, zs->stride, zs->layer_stride,
-                         BLIT_ZS, ts_iova);
+                         false, BLIT_ZS, ts_iova);
    }
    for (uint32_t i = 0; i < nr_cbufs && i < 8; i++) {
       if (!bufs[i].valid || !(store_color_mask & (1u << i)))
          continue;
       emit_gmem2mem_surf(&b, bufs[i].iova, bufs[i].stride, bufs[i].layer_stride,
+                         bufs[i].tile_mode != 0,
                          (enum a5xx_blit_buf)(BLIT_MRT0 + i), ts_iova);
    }
    return (uint32_t)(b.cur - b.start);

@@ -46,6 +46,11 @@ bool tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd);
 void tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd);
 void tu_a5xx_rp_end(struct tu_cmd_buffer *cmd);
 void tu_a5xx_emit_rp_clears_bypass(struct tu_cmd_buffer *cmd, uint32_t subpass_idx);
+bool tu_a5xx_alloc_scratch(struct tu_device *dev,
+                           uint32_t size,
+                           uint32_t align_bytes,
+                           void **cpu_out,
+                           uint64_t *iova_out);
 
 VkResult tu_a5xx_image_init(struct tu_device *device,
                             struct tu_image *image,

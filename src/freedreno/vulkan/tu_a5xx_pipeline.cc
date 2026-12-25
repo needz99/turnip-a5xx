@@ -433,6 +433,16 @@ a5xx_upload_alloc(struct tu_device *dev,
    return true;
 }
 
+bool
+tu_a5xx_alloc_scratch(struct tu_device *dev,
+                      uint32_t size,
+                      uint32_t align_bytes,
+                      void **cpu_out,
+                      uint64_t *iova_out)
+{
+   return a5xx_upload_alloc(dev, size, align_bytes, cpu_out, iova_out);
+}
+
 static void
 a5xx_cmd_release_rp_resources(struct tu_a5xx_cmd_state *st)
 {
@@ -1378,13 +1388,13 @@ tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
       const uint32_t lvl = iview->vk.base_mip_level;
       const uint32_t layer = iview->vk.base_array_layer;
       const enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
-      if (img->vk.samples != 1 || fdl_tile_mode(lay, lvl) != 0 ||
+      if (img->vk.samples != 1 ||
           !tu_a5xx_hw_gmem_color_fmt_ok(pfmt))
          return false;
       cbuf_cpp[i] = util_format_get_blocksize(pfmt);
       mrts[i].valid = true;
       mrts[i].format = pfmt;
-      mrts[i].tile_mode = 0;
+      mrts[i].tile_mode = fdl_tile_mode(lay, lvl);
       mrts[i].stride = fdl_pitch(lay, lvl);
       mrts[i].layer_stride = lay->slices[lvl].size0;
       mrts[i].iova = img->iova + fdl_surface_offset(lay, lvl, layer);
@@ -1649,7 +1659,8 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
                continue;
             tu_cs_reserve(cs, A5XX_MAX_GMEM_CLEAR_DWORDS);
             cs->cur += tu_a5xx_hw_emit_gmem_clear_color(
-               cs->cur, i, cst->rp_rt_fmts[i], cst->rp_clear_color_vals[i], ts);
+               cs->cur, i, cst->rp_rt_fmts[i],
+               cst->rp_clear_color_vals[i], ts);
          }
          if (cst->rp_zs.valid && (cst->rp_clear_depth || cst->rp_clear_stencil)) {
             tu_cs_reserve(cs, A5XX_MAX_GMEM_CLEAR_DWORDS + 32);

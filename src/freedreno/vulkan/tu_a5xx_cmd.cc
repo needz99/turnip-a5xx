@@ -179,15 +179,18 @@ a5xx_emit_byte_copy_range(struct tu_cs *cs, uint64_t dst_raw, uint64_t src_raw, 
 }
 
 static void
-a5xx_copy_linear_buf_img(struct tu_cs *cs,
+a5xx_copy_linear_buf_img(struct tu_device *dev,
+                         struct tu_cs *cs,
                          uint64_t buf_iova, uint32_t buf_row_bytes,
                          const struct tu_image *img,
                          const VkBufferImageCopy2 *region,
                          bool buf_to_img)
 {
    const struct fdl_layout *layout = &img->layout[0];
+   const enum pipe_format pfmt = vk_format_to_pipe_format(img->vk.format);
    const uint32_t cpp = layout->cpp;
    const uint32_t level = region->imageSubresource.mipLevel;
+   const uint32_t tile_mode = fdl_tile_mode(layout, level);
    const uint32_t img_pitch = fdl_pitch(layout, level);
    const uint32_t img_array_pitch = layout->slices[level].size0;
    const uint32_t width = region->imageExtent.width;
@@ -208,7 +211,7 @@ a5xx_copy_linear_buf_img(struct tu_cs *cs,
    const uint32_t buf_shift_bytes = (uint32_t)(buf_base_raw - buf_base);
    const bool can_blit2d =
       tu_a5xx_hw_can_blit2d_cpp(cpp) &&
-      fdl_tile_mode(layout, level) == 0 &&
+      (tile_mode == 0 || tu_a5xx_hw_can_copy_format(pfmt)) &&
       (row_bytes % 64 == 0) &&
       (img_pitch % 64 == 0) &&
       (buf_shift_bytes % cpp == 0) &&
@@ -234,19 +237,75 @@ a5xx_copy_linear_buf_img(struct tu_cs *cs,
          const uint32_t barray = MAX2(slice_bytes, height * row_bytes);
 
          tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
-         if (buf_to_img) {
-            cs->cur += tu_a5xx_hw_blit2d_copy_raw(
-               cs->cur, cpp,
-               baddr, row_bytes, barray, bx1, 0, bx2, height - 1,
-               iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2);
+         if (tile_mode == 0) {
+            if (buf_to_img) {
+               cs->cur += tu_a5xx_hw_blit2d_copy_raw(
+                  cs->cur, cpp,
+                  baddr, row_bytes, barray, bx1, 0, bx2, height - 1,
+                  iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2);
+            } else {
+               cs->cur += tu_a5xx_hw_blit2d_copy_raw(
+                  cs->cur, cpp,
+                  iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2,
+                  baddr, row_bytes, barray, bx1, 0, bx2, height - 1);
+            }
+         } else if (buf_to_img) {
+            cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+               cs->cur, pfmt, 0, baddr, row_bytes, barray, bx1, 0, bx2, height - 1,
+               pfmt, tile_mode, iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2);
          } else {
-            cs->cur += tu_a5xx_hw_blit2d_copy_raw(
-               cs->cur, cpp,
-               iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2,
-               baddr, row_bytes, barray, bx1, 0, bx2, height - 1);
+            cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+               cs->cur, pfmt, tile_mode, iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2,
+               pfmt, 0, baddr, row_bytes, barray, bx1, 0, bx2, height - 1);
          }
       }
       return;
+   }
+
+   /* Tiled image with unaligned buffer pitch/offset: bounce via 64B-aligned linear scratch. */
+   if (tile_mode != 0 && tu_a5xx_hw_can_copy_format(pfmt)) {
+      const uint32_t temp_pitch = align(copy_bytes, 64);
+      const uint32_t temp_arr = align(height, 32) * temp_pitch;
+      const uint32_t slices = MAX2(depth, layer_count);
+      const uint32_t ix1 = region->imageOffset.x;
+      const uint32_t iy1 = region->imageOffset.y;
+      const uint32_t ix2 = ix1 + width - 1;
+      const uint32_t iy2 = iy1 + height - 1;
+      void *scpu = NULL;
+      uint64_t siova = 0;
+
+      if (tu_a5xx_alloc_scratch(dev, temp_arr, 64, &scpu, &siova)) {
+         a5xx_emit_blit2d_setup(cs);
+         for (uint32_t z = 0; z < slices; z++) {
+            const uint32_t layer =
+               region->imageSubresource.baseArrayLayer + (depth > 1 ? 0 : z);
+            const uint64_t iaddr =
+               img->iova + a5xx_image_offset(img, 0, level, layer) +
+               (uint64_t)(depth > 1 ? region->imageOffset.z + z : 0) * img_array_pitch;
+            if (buf_to_img) {
+               for (uint32_t y = 0; y < height; y++) {
+                  const uint64_t b_row =
+                     buf_base_raw + (uint64_t)z * slice_bytes + (uint64_t)y * row_bytes;
+                  a5xx_emit_byte_copy_range(cs, siova + (uint64_t)y * temp_pitch, b_row, copy_bytes);
+               }
+               tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+               cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+                  cs->cur, pfmt, 0, siova, temp_pitch, temp_arr, 0, 0, width - 1, height - 1,
+                  pfmt, tile_mode, iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2);
+            } else {
+               tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+               cs->cur += tu_a5xx_hw_blit2d_copy_fmt(
+                  cs->cur, pfmt, tile_mode, iaddr, img_pitch, img_array_pitch, ix1, iy1, ix2, iy2,
+                  pfmt, 0, siova, temp_pitch, temp_arr, 0, 0, width - 1, height - 1);
+               for (uint32_t y = 0; y < height; y++) {
+                  const uint64_t b_row =
+                     buf_base_raw + (uint64_t)z * slice_bytes + (uint64_t)y * row_bytes;
+                  a5xx_emit_byte_copy_range(cs, b_row, siova + (uint64_t)y * temp_pitch, copy_bytes);
+               }
+            }
+         }
+         return;
+      }
    }
 
    if ((copy_bytes % 4 == 0) && (region->bufferOffset % 4 == 0) &&
@@ -379,10 +438,29 @@ tu_a5xx_image_init(struct tu_device *device,
       (modifier == DRM_FORMAT_MOD_INVALID) ? DRM_FORMAT_MOD_LINEAR : modifier;
 #endif
 
-   /* Milestone 2 keeps all images linear (TILE5_LINEAR = 0) for WSI scanout
-    * and CPU-visible verification before enabling TILE5_3 blits later.
-    */
+   static int no_tile5 = -1;
+   if (no_tile5 < 0) {
+      const char *v = getenv("TU_A5XX_NO_TILE5");
+      no_tile5 = (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+   }
+
    const enum pipe_format pfmt = vk_format_to_pipe_format(image->vk.format);
+   const bool external_or_wsi =
+      (modifier != DRM_FORMAT_MOD_INVALID) ||
+      (plane_layouts != NULL) ||
+      (vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO) != NULL) ||
+      (vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) != NULL);
+   const uint32_t tile_mode =
+      (!no_tile5 &&
+       !external_or_wsi &&
+       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+       image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->vk.samples == 1 &&
+       !(image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+       !(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+       tu_a5xx_hw_can_tile_format(pfmt))
+      ? 3 /* TILE5_3 */ : 0;
+
    struct fdl_layout *layout = &image->layout[0];
    struct fdl_image_params params = {
       .format = pfmt,
@@ -392,7 +470,7 @@ tu_a5xx_image_init(struct tu_device *device,
       .depth0 = image->vk.extent.depth,
       .mip_levels = image->vk.mip_levels,
       .array_size = image->vk.array_layers,
-      .tile_mode = 0,
+      .tile_mode = tile_mode,
       .ubwc = false,
       .force_ubwc = false,
       .is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D,
@@ -781,7 +859,7 @@ tu_a5xx_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
-      a5xx_copy_linear_buf_img(&cmd->cs, dst->vk.device_address,
+      a5xx_copy_linear_buf_img(cmd->device, &cmd->cs, dst->vk.device_address,
                                reg->bufferRowLength * cpp,
                                src, reg, false);
    }
@@ -828,7 +906,7 @@ tu_a5xx_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
-      a5xx_copy_linear_buf_img(&cmd->cs, src->vk.device_address,
+      a5xx_copy_linear_buf_img(cmd->device, &cmd->cs, src->vk.device_address,
                                reg->bufferRowLength * cpp,
                                dst, reg, true);
    }
