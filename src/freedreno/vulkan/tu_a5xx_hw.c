@@ -805,7 +805,27 @@ tu_a5xx_hw_clear_ds_rect(uint32_t *out,
                          uint64_t ts_iova)
 {
    const enum a5xx_depth_format dfmt = a5xx_pipe2depth(pfmt);
-   if (dfmt == DEPTH5_NONE || dfmt == DEPTH5_32)
+   if (dfmt == DEPTH5_NONE)
+      return 0;
+
+   /* On A5xx, BLIT_ZS fast-clear rejects DEPTH5_32 (matches fd5_draw.c).
+    * Clear Z32_FLOAT as RB5_R32_FLOAT MRT0, then flush color & invalidate depth
+    * so subsequent depth tests observe the cleared values.
+    */
+   if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
+      if (!clear_depth)
+         return 0;
+      float d = (float)depth;
+      uint32_t col[4] = { 0, 0, 0, 0 };
+      memcpy(&col[0], &d, sizeof(d));
+      uint32_t n = tu_a5xx_hw_clear_color_rect(out, PIPE_FORMAT_R32_FLOAT,
+                                               TILE5_LINEAR, addr, stride,
+                                               layer_stride, x1, y1, x2, y2,
+                                               col, ts_iova);
+      n += tu_a5xx_hw_emit_flush_all(out + n, ts_iova);
+      return n;
+   }
+   if (dfmt == DEPTH5_32)
       return 0;
 
    uint32_t mask = 0;
