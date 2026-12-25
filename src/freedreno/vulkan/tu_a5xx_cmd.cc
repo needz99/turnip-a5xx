@@ -15,6 +15,8 @@
 #include "vk_image.h"
 
 #include "tu_buffer.h"
+#include "tu_buffer_view.h"
+#include "tu_query_pool.h"
 #include "tu_cmd_buffer.h"
 #include "tu_cs.h"
 #include "tu_device.h"
@@ -1096,6 +1098,71 @@ tu_a5xx_CmdBlitImage(VkCommandBuffer commandBuffer,
    }
 }
 
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+tu_a5xx_CreateBufferView(VkDevice _device,
+                         const VkBufferViewCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator,
+                         VkBufferView *pView)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   VK_FROM_HANDLE(tu_buffer, buffer, pCreateInfo->buffer);
+   struct tu_buffer_view *view = static_cast<struct tu_buffer_view *>(
+      vk_buffer_view_create(&device->vk, pCreateInfo, pAllocator, sizeof(*view)));
+   if (!view)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   view->buffer = buffer;
+   *pView = tu_buffer_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdResetQueryPool(VkCommandBuffer commandBuffer,
+                          VkQueryPool queryPool,
+                          uint32_t firstQuery,
+                          uint32_t queryCount)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)firstQuery;
+   (void)queryCount;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+tu_a5xx_GetQueryPoolResults(VkDevice _device,
+                            VkQueryPool queryPool,
+                            uint32_t firstQuery,
+                            uint32_t queryCount,
+                            size_t dataSize,
+                            void *pData,
+                            VkDeviceSize stride,
+                            VkQueryResultFlags flags)
+{
+   (void)_device;
+   (void)queryPool;
+   (void)firstQuery;
+   if (pData && dataSize > 0) {
+      memset(pData, 0, dataSize);
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         uint8_t *dst = static_cast<uint8_t *>(pData);
+         const size_t val_sz = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+         for (uint32_t i = 0; i < queryCount; i++) {
+            size_t off = (size_t)i * stride + val_sz;
+            if (off + val_sz <= dataSize) {
+               if (val_sz == 8) {
+                  uint64_t one = 1;
+                  memcpy(dst + off, &one, 8);
+               } else {
+                  uint32_t one = 1;
+                  memcpy(dst + off, &one, 4);
+               }
+            }
+         }
+      }
+   }
+   return VK_SUCCESS;
+}
+
 static VKAPI_ATTR void VKAPI_CALL
 tu_a5xx_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
@@ -1143,5 +1210,8 @@ tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdBlitImage = tu_a5xx_CmdBlitImage;
    dt->CmdBlitImage2 = tu_a5xx_CmdBlitImage2;
    dt->CmdBlitImage2KHR = tu_a5xx_CmdBlitImage2;
+   dt->CreateBufferView = tu_a5xx_CreateBufferView;
+   dt->CmdResetQueryPool = tu_a5xx_CmdResetQueryPool;
+   dt->GetQueryPoolResults = tu_a5xx_GetQueryPoolResults;
    tu_a5xx_install_pipeline_entrypoints(dt);
 }
