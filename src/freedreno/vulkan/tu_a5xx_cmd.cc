@@ -153,6 +153,28 @@ a5xx_emit_mem_to_mem(struct tu_cs *cs, uint64_t dst, uint64_t src, uint32_t dwor
    }
 }
 
+
+static void
+a5xx_emit_byte_copy_range(struct tu_cs *cs, uint64_t dst_raw, uint64_t src_raw, uint64_t size)
+{
+   for (uint64_t off = 0; off < size; off += (0x4000 - 0x40)) {
+      const uint64_t sraw = src_raw + off;
+      const uint64_t draw = dst_raw + off;
+      const uint64_t sa = sraw & ~UINT64_C(0x3f);
+      const uint64_t da = draw & ~UINT64_C(0x3f);
+      const uint32_t sshift = (uint32_t)(sraw - sa);
+      const uint32_t dshift = (uint32_t)(draw - da);
+      const uint32_t w = (uint32_t)MIN2(size - off, (uint64_t)(0x4000 - 0x40));
+      const uint32_t pitch = align(w + MAX2(sshift, dshift), 64);
+
+      tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+      cs->cur += tu_a5xx_hw_blit2d_copy_raw(
+         cs->cur, 1,
+         sa, pitch, MAX2(128u, pitch), sshift, 0, sshift + w - 1, 0,
+         da, pitch, MAX2(128u, pitch), dshift, 0, dshift + w - 1, 0);
+   }
+}
+
 static void
 a5xx_copy_linear_buf_img(struct tu_cs *cs,
                          uint64_t buf_iova, uint32_t buf_row_bytes,
@@ -250,10 +272,27 @@ a5xx_copy_linear_buf_img(struct tu_cs *cs,
       return;
    }
 
-   mesa_loge("tu-a5xx: unsupported unaligned buffer<->image copy "
-             "(cpp=%u copy=%u row=%u img_pitch=%u off=%llu)",
-             cpp, copy_bytes, row_bytes, img_pitch,
-             (unsigned long long)region->bufferOffset);
+   /* Byte-exact fallback via BLIT2D R8 (cpp=1) row-by-row. */
+   a5xx_emit_blit2d_setup(cs);
+   const uint32_t slices = MAX2(depth, layer_count);
+   for (uint32_t z = 0; z < slices; z++) {
+      const uint32_t layer =
+         region->imageSubresource.baseArrayLayer + (depth > 1 ? 0 : z);
+      const uint64_t iaddr =
+         img->iova + a5xx_image_offset(img, 0, level, layer) +
+         (uint64_t)(depth > 1 ? region->imageOffset.z + z : 0) * img_array_pitch;
+      for (uint32_t y = 0; y < height; y++) {
+         const uint64_t b_row =
+            buf_base_raw + (uint64_t)z * slice_bytes + (uint64_t)y * row_bytes;
+         const uint64_t i_row =
+            iaddr + (uint64_t)(region->imageOffset.y + y) * img_pitch +
+            (uint64_t)region->imageOffset.x * cpp;
+         if (buf_to_img)
+            a5xx_emit_byte_copy_range(cs, i_row, b_row, copy_bytes);
+         else
+            a5xx_emit_byte_copy_range(cs, b_row, i_row, copy_bytes);
+      }
+   }
 }
 
 static void
@@ -691,22 +730,7 @@ tu_a5xx_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
       const uint64_t sbase = src->vk.device_address + reg->srcOffset;
       const uint64_t dbase = dst->vk.device_address + reg->dstOffset;
 
-      for (uint64_t off = 0; off < reg->size; off += (0x4000 - 0x40)) {
-         const uint64_t sraw = sbase + off;
-         const uint64_t draw = dbase + off;
-         const uint64_t sa = sraw & ~UINT64_C(0x3f);
-         const uint64_t da = draw & ~UINT64_C(0x3f);
-         const uint32_t sshift = (uint32_t)(sraw - sa);
-         const uint32_t dshift = (uint32_t)(draw - da);
-         const uint32_t w = (uint32_t)MIN2(reg->size - off, 0x4000 - 0x40);
-         const uint32_t p = align(w + MAX2(sshift, dshift), 64);
-
-         tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
-         cs->cur += tu_a5xx_hw_blit2d_copy_raw(
-            cs->cur, 1,
-            sa, p, 128, sshift, 0, sshift + w - 1, 0,
-            da, p, 128, dshift, 0, dshift + w - 1, 0);
-      }
+      a5xx_emit_byte_copy_range(cs, dbase, sbase, reg->size);
    }
 }
 
