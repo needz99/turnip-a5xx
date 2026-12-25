@@ -167,11 +167,14 @@ a5xx_emit_byte_copy_range(struct tu_cs *cs, uint64_t dst_raw, uint64_t src_raw, 
       const uint32_t w = (uint32_t)MIN2(size - off, (uint64_t)(0x4000 - 0x40));
       const uint32_t pitch = align(w + MAX2(sshift, dshift), 64);
 
+      /* Adreno 5xx BLIT2D requires ARRAY_PITCH=128 for 1D buffer copies to
+       * avoid hardware overfetch IOMMU faults (matches fd5_blitter.c).
+       */
       tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
       cs->cur += tu_a5xx_hw_blit2d_copy_raw(
          cs->cur, 1,
-         sa, pitch, MAX2(128u, pitch), sshift, 0, sshift + w - 1, 0,
-         da, pitch, MAX2(128u, pitch), dshift, 0, dshift + w - 1, 0);
+         sa, pitch, 128u, sshift, 0, sshift + w - 1, 0,
+         da, pitch, 128u, dshift, 0, dshift + w - 1, 0);
    }
 }
 

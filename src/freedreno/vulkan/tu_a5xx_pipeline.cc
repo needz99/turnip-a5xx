@@ -271,6 +271,10 @@ struct tu_a5xx_cmd_state {
    bool rp_active;
    bool rp_use_binning;
    bool rp_has_draws;
+   uint32_t rp_draw_count;
+   uint32_t rp_total_verts;
+   bool rp_has_blend;
+   bool rp_has_depth_rw;
    struct tu_a5xx_hw_gmem_layout rp_gmem;
    uint32_t rp_nr_cbufs;
    struct tu_a5xx_hw_mrt rp_mrts[8];
@@ -1465,6 +1469,10 @@ tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
    cst->rp_active = true;
    cst->rp_use_binning = use_binning;
    cst->rp_has_draws = false;
+   cst->rp_draw_count = 0;
+   cst->rp_total_verts = 0;
+   cst->rp_has_blend = false;
+   cst->rp_has_depth_rw = false;
    cst->rp_gmem = gmem;
    cst->rp_nr_cbufs = subpass->color_count;
    memcpy(cst->rp_mrts, mrts, sizeof(mrts));
@@ -1516,13 +1524,36 @@ tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd)
    }
    cst->rp_vis_count = 0;
    cst->rp_has_draws = false;
+   cst->rp_draw_count = 0;
+   cst->rp_total_verts = 0;
+   cst->rp_has_blend = false;
+   cst->rp_has_depth_rw = false;
 }
 
 void
 tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
 {
+   static int force_gmem = -1;
+   if (force_gmem < 0)
+      force_gmem = a5xx_env_flag("TU_A5XX_FORCE_GMEM");
+
    struct tu_a5xx_cmd_state *cst = a5xx_get_cmd_state(cmd, false);
    if (!cst || !cst->rp_active) {
+      struct tu_cs *cs = &cmd->cs;
+      tu_cs_reserve(cs, A5XX_MAX_FLUSH_DWORDS);
+      cs->cur += tu_a5xx_hw_emit_flush_all(cs->cur, a5xx_pipe_ts_iova(cmd->device));
+      return;
+   }
+
+   const uint32_t num_tiles = cst->rp_gmem.nbins_x * cst->rp_gmem.nbins_y;
+   /* Auto-bypass light multi-tile passes where tiling overhead exceeds savings. */
+   const bool auto_sysmem = !force_gmem && num_tiles > 2 &&
+      (!cst->rp_has_draws ||
+       (!cst->rp_has_depth_rw && cst->rp_draw_count <= 8 &&
+        (!cst->rp_has_blend || cst->rp_total_verts <= 48)) ||
+       (cst->rp_draw_count == 1 && !cst->rp_has_blend && cst->rp_total_verts <= 36));
+   if (auto_sysmem) {
+      tu_a5xx_rp_flush_fallback(cmd);
       struct tu_cs *cs = &cmd->cs;
       tu_cs_reserve(cs, A5XX_MAX_FLUSH_DWORDS);
       cs->cur += tu_a5xx_hw_emit_flush_all(cs->cur, a5xx_pipe_ts_iova(cmd->device));
@@ -1538,7 +1569,6 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
       tu_cs_end(&node->bin_cs);
 
    const struct tu_a5xx_hw_gmem_layout *gmem = &cst->rp_gmem;
-   const uint32_t num_tiles = gmem->nbins_x * gmem->nbins_y;
    struct tu_a5xx_hw_gmem_tile stack_tiles[64];
    struct tu_a5xx_hw_gmem_tile *tiles =
       num_tiles <= 64 ? stack_tiles :
@@ -1546,9 +1576,15 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
    tu_a5xx_hw_gmem_tiles(gmem, tiles);
 
    uint64_t vsc_size_iova = 0, vsc_pipe_iova = 0;
-   bool use_binning = cst->rp_use_binning && cst->rp_has_draws && node->has_bin_cs;
+   /* Skip HW binning for a single quad since it touches tiles anyway. */
+   bool use_binning = cst->rp_use_binning && cst->rp_has_draws && node->has_bin_cs &&
+                      !(cst->rp_draw_count == 1 && cst->rp_total_verts <= 6);
    if (use_binning)
       use_binning = a5xx_ensure_vsc_bos(cmd->device, &vsc_size_iova, &vsc_pipe_iova);
+   if (!use_binning) {
+      for (uint32_t i = 0; i < cst->rp_vis_count; i++)
+         *cst->rp_vis_dwords[i] &= ~1u;
+   }
 
    const uint64_t ts = a5xx_pipe_ts_iova(cmd->device);
    struct tu_cs *cs = &cmd->cs;
@@ -1648,6 +1684,10 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
       free(tiles);
    cst->rp_vis_count = 0;
    cst->rp_has_draws = false;
+   cst->rp_draw_count = 0;
+   cst->rp_total_verts = 0;
+   cst->rp_has_blend = false;
+   cst->rp_has_depth_rw = false;
 }
 
 static void
@@ -1688,6 +1728,20 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    if (gmem_mode) {
       memcpy(rt_fmts, cst->rp_rt_fmts, sizeof(rt_fmts));
       cst->rp_has_draws = true;
+      cst->rp_draw_count++;
+      uint64_t verts = (uint64_t)count * MAX2(1u, instance_count);
+      if (verts > UINT32_MAX - cst->rp_total_verts)
+         cst->rp_total_verts = UINT32_MAX;
+      else
+         cst->rp_total_verts += (uint32_t)verts;
+      for (uint32_t i = 0; i < p->blend.rt_count && i < 8; i++) {
+         if (p->blend.rt[i].blend_enable)
+            cst->rp_has_blend = true;
+      }
+      if (p->blend.logic_op_enable)
+         cst->rp_has_blend = true;
+      if (p->zsa.depth_test || p->zsa.depth_write || p->zsa.stencil_test)
+         cst->rp_has_depth_rw = true;
       tu_cs_reserve(cs, 8);
       cs->cur += tu_a5xx_hw_emit_render_cntl(cs->cur, false, false);
       if (bcs) {
