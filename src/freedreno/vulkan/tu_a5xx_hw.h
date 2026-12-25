@@ -399,6 +399,87 @@ uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
                               uint32_t first_instance,
                               uint32_t restart_index);
 
+
+/* ---- Milestone 4: Compute, SSBO, Storage Images, & Full Barrier ---- */
+
+#define A5XX_MAX_CS_PROGRAM_DWORDS 128
+#define A5XX_MAX_CS_DISPATCH_DWORDS 32
+
+struct tu_a5xx_hw_stage_cs {
+   uint64_t iova;
+   uint32_t instrlen;
+   uint32_t constlen; /* vec4 units (/4 of ir3 constlen) */
+   uint32_t max_reg;
+   uint32_t max_half_reg;
+   uint32_t branchstack;
+   bool double_threadsize;
+   bool has_ssbo;
+   uint32_t local_id_regid;
+   uint32_t wgid_regid;
+   uint32_t local_size[3];
+};
+
+struct tu_a5xx_hw_ssbo_desc {
+   uint64_t iova;
+   uint32_t size; /* bytes */
+};
+
+struct tu_a5xx_hw_image_desc {
+   bool valid;
+   enum pipe_format format;
+   uint32_t tile_mode;
+   uint32_t tex_type; /* 0=1d,1=2d,2=3d,3=cube */
+   uint32_t width;
+   uint32_t height;
+   uint32_t depth;
+   uint32_t pitch;
+   uint32_t pitchalign;
+   uint32_t array_pitch;
+   uint64_t iova;
+};
+
+uint32_t tu_a5xx_hw_emit_cs_prog(uint32_t *out,
+                                 const struct tu_a5xx_hw_stage_cs *cs);
+
+uint32_t tu_a5xx_hw_emit_cs_const_direct(uint32_t *out,
+                                         uint32_t regid,
+                                         uint32_t dwords,
+                                         const uint32_t *data);
+
+uint32_t tu_a5xx_hw_emit_cs_const_ptrs(uint32_t *out,
+                                       uint32_t regid,
+                                       uint32_t num,
+                                       const uint64_t *iovas);
+
+uint32_t tu_a5xx_hw_emit_cs_tex_state(uint32_t *out,
+                                      uint32_t num_samplers,
+                                      const struct tu_a5xx_hw_sampler *samplers,
+                                      uint32_t bcolor_offset,
+                                      uint32_t num_textures,
+                                      const struct tu_a5xx_hw_tex_view *textures);
+
+uint32_t tu_a5xx_hw_emit_cs_tex_counts(uint32_t *out,
+                                       uint32_t cs_count,
+                                       bool has_storage_image);
+
+uint32_t tu_a5xx_hw_emit_ssbos(uint32_t *out,
+                               bool is_cs,
+                               uint32_t count,
+                               const struct tu_a5xx_hw_ssbo_desc *ssbos);
+
+uint32_t tu_a5xx_hw_emit_image_slot(uint32_t *out,
+                                    bool is_cs,
+                                    uint32_t ssbo_slot,
+                                    int32_t tex_slot, /* -1 if write-only / unused */
+                                    const struct tu_a5xx_hw_image_desc *img);
+
+uint32_t tu_a5xx_hw_emit_cs_dispatch(uint32_t *out,
+                                     const uint32_t local_size[3],
+                                     const uint32_t num_groups[3],
+                                     bool indirect,
+                                     uint64_t indirect_iova,
+                                     uint64_t ts_iova);
+
 #ifdef __cplusplus
 }
 #endif

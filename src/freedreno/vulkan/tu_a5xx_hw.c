@@ -687,8 +687,10 @@ uint32_t
 tu_a5xx_hw_emit_flush_all(uint32_t *out, uint64_t ts_iova)
 {
    struct a5xx_buf b = { .start = out, .cur = out };
+   emit_wfi(&b);
    emit_event(&b, PC_CCU_FLUSH_COLOR_TS, ts_iova, true);
    emit_event(&b, PC_CCU_FLUSH_DEPTH_TS, ts_iova, true);
+   emit_event(&b, CACHE_FLUSH_TS, ts_iova, true);
    emit_event(&b, PC_CCU_INVALIDATE_COLOR, ts_iova, false);
    emit_event(&b, PC_CCU_INVALIDATE_DEPTH, ts_iova, false);
    emit_cache_flush(&b);
@@ -2145,6 +2147,362 @@ tu_a5xx_hw_emit_draw(uint32_t *out,
       emit(&b, 0x0);
       emit_qw(&b, index_iova);
       emit(&b, max_indices);
+   }
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+/* ---- Milestone 4: Compute, SSBO, & Storage Image emitters ---- */
+
+uint32_t
+tu_a5xx_hw_emit_cs_prog(uint32_t *out,
+                        const struct tu_a5xx_hw_stage_cs *cs)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a3xx_threadsize thrsz =
+      cs->double_threadsize ? FOUR_QUADS : TWO_QUADS;
+
+   emit_wfi(&b);
+
+   /* Match fd5_compute.c::cs_program_emit() register-for-register.
+    * Keep instrlen=0 (fetch directly from SP_CS_OBJ_START) for reliability.
+    */
+   emit_reg(&b, REG_A5XX_SP_SP_CNTL, 0x00000000);
+   emit_reg(&b, REG_A5XX_HLSQ_CONTROL_0_REG,
+            A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(TWO_QUADS) |
+            A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(thrsz) |
+            0x00000880);
+
+   emit_reg(&b, REG_A5XX_SP_CS_CTRL_REG0,
+            A5XX_SP_CS_CTRL_REG0_THREADSIZE(thrsz) |
+            A5XX_SP_CS_CTRL_REG0_HALFREGFOOTPRINT(cs->max_half_reg + 1) |
+            A5XX_SP_CS_CTRL_REG0_FULLREGFOOTPRINT(cs->max_reg + 1) |
+            A5XX_SP_CS_CTRL_REG0_BRANCHSTACK(cs->branchstack) |
+            0x2);
+
+   emit_reg(&b, REG_A5XX_HLSQ_CS_CONFIG,
+            A5XX_HLSQ_CS_CONFIG_CONSTOBJECTOFFSET(0) |
+            A5XX_HLSQ_CS_CONFIG_SHADEROBJOFFSET(0) |
+            A5XX_HLSQ_CS_CONFIG_ENABLED);
+
+   emit_reg(&b, REG_A5XX_HLSQ_CS_CNTL,
+            A5XX_HLSQ_CS_CNTL_INSTRLEN(0) |
+            (cs->has_ssbo ? A5XX_HLSQ_CS_CNTL_SSBO_ENABLE : 0));
+
+   emit_reg(&b, REG_A5XX_SP_CS_CONFIG,
+            A5XX_SP_CS_CONFIG_CONSTOBJECTOFFSET(0) |
+            A5XX_SP_CS_CONFIG_SHADEROBJOFFSET(0) |
+            A5XX_SP_CS_CONFIG_ENABLED);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_CS_CONSTLEN, 2);
+   emit(&b, cs->constlen);
+   emit(&b, 0); /* HLSQ_CS_INSTRLEN */
+
+   emit_pkt4(&b, REG_A5XX_SP_CS_OBJ_START, 2);
+   emit_qw(&b, cs->iova);
+
+   emit_reg(&b, REG_A5XX_HLSQ_UPDATE_CNTL, 0x1f00000);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_CS_CNTL_0, 2);
+   emit(&b, A5XX_HLSQ_CS_CNTL_0_WGIDCONSTID(cs->wgid_regid) |
+            A5XX_HLSQ_CS_CNTL_0_UNK0((63u << 2) | 0u) |
+            A5XX_HLSQ_CS_CNTL_0_UNK1((63u << 2) | 0u) |
+            A5XX_HLSQ_CS_CNTL_0_LOCALIDREGID(cs->local_id_regid));
+   emit(&b, A5XX_HLSQ_CS_CNTL_1_WORKITEMRASTORDER(WORKITEMRASTORDER_LINEAR));
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_cs_const_direct(uint32_t *out,
+                                uint32_t regid,
+                                uint32_t dwords,
+                                const uint32_t *data)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_wfi(&b);
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + dwords);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+            CP_LOAD_STATE4_0_NUM_UNIT(dwords / 4));
+   emit(&b, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+            CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < dwords; i++)
+      emit(&b, data[i]);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_cs_const_ptrs(uint32_t *out,
+                              uint32_t regid,
+                              uint32_t num,
+                              const uint64_t *iovas)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t anum = align(num, 2);
+   emit_wfi(&b);
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2 * anum);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(regid / 4) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+            CP_LOAD_STATE4_0_NUM_UNIT(anum / 2));
+   emit(&b, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+            CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < num; i++) {
+      if (iovas[i]) {
+         emit_qw(&b, iovas[i]);
+      } else {
+         emit(&b, 0xbad00000 | (i << 16));
+         emit(&b, 0xbad00000 | (i << 16));
+      }
+   }
+   for (uint32_t i = num; i < anum; i++) {
+      emit(&b, 0xffffffff);
+      emit(&b, 0xffffffff);
+   }
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_cs_tex_state(uint32_t *out,
+                             uint32_t num_samplers,
+                             const struct tu_a5xx_hw_sampler *samplers,
+                             uint32_t bcolor_offset,
+                             uint32_t num_textures,
+                             const struct tu_a5xx_hw_tex_view *textures)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   if (num_samplers > 0) {
+      emit_pkt7(&b, CP_LOAD_STATE4, 3 + 4 * num_samplers);
+      emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+               CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+               CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_TEX) |
+               CP_LOAD_STATE4_0_NUM_UNIT(num_samplers));
+      emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) |
+               CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+      for (uint32_t i = 0; i < num_samplers; i++) {
+         emit(&b, samplers[i].texsamp[0]);
+         emit(&b, samplers[i].texsamp[1]);
+         emit(&b, samplers[i].texsamp[2] |
+                  A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor_offset + i));
+         emit(&b, samplers[i].texsamp[3]);
+      }
+   }
+   if (num_textures > 0) {
+      emit_pkt7(&b, CP_LOAD_STATE4, 3 + 12 * num_textures);
+      emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+               CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+               CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_TEX) |
+               CP_LOAD_STATE4_0_NUM_UNIT(num_textures));
+      emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+               CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+      for (uint32_t i = 0; i < num_textures; i++) {
+         for (uint32_t j = 0; j < 12; j++)
+            emit(&b, textures[i].texconst[j]);
+      }
+   }
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_cs_tex_counts(uint32_t *out,
+                              uint32_t cs_count,
+                              bool has_storage_image)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_reg(&b, REG_A5XX_TPL1_VS_TEX_COUNT, 0);
+   emit_reg(&b, REG_A5XX_TPL1_HS_TEX_COUNT, 0);
+   emit_reg(&b, REG_A5XX_TPL1_DS_TEX_COUNT, 0);
+   emit_reg(&b, REG_A5XX_TPL1_GS_TEX_COUNT, 0);
+   emit_reg(&b, REG_A5XX_TPL1_FS_TEX_COUNT, 0);
+   emit_reg(&b, REG_A5XX_TPL1_CS_TEX_COUNT, has_storage_image ? ~0u : cs_count);
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_ssbos(uint32_t *out,
+                      bool is_cs,
+                      uint32_t count,
+                      const struct tu_a5xx_hw_ssbo_desc *ssbos)
+{
+   if (count == 0)
+      return 0;
+
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a4xx_state_block sb = is_cs ? SB4_CS_SSBO : SB4_SSBO;
+
+   /* On A5xx SSBO size is in bytes: WIDTH = sz[15:0], HEIGHT = sz[31:16]. */
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2 * count);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(count));
+   emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+            CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < count; i++) {
+      uint32_t sz = ssbos[i].size;
+      emit(&b, A5XX_SSBO_1_0_WIDTH(sz & 0xffffu));
+      emit(&b, A5XX_SSBO_1_1_HEIGHT(sz >> 16));
+   }
+
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2 * count);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(0) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(count));
+   emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_UBO) |
+            CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   for (uint32_t i = 0; i < count; i++)
+      emit_qw(&b, ssbos[i].iova);
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_image_slot(uint32_t *out,
+                           bool is_cs,
+                           uint32_t ssbo_slot,
+                           int32_t tex_slot,
+                           const struct tu_a5xx_hw_image_desc *img)
+{
+   if (!img->valid)
+      return 0;
+
+   const enum a5xx_tex_fmt fmt = a5xx_pipe2tex(img->format);
+   if (fmt == TFMT5_NONE)
+      return 0;
+
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const enum a4xx_state_block imgsb = is_cs ? SB4_CS_SSBO : SB4_SSBO;
+   const enum a4xx_state_block texsb = is_cs ? SB4_CS_TEX : SB4_FS_TEX;
+   const bool srgb = util_format_is_srgb(img->format);
+
+   enum a5xx_tex_type ttype = A5XX_TEX_2D;
+   switch (img->tex_type) {
+   case 0: ttype = A5XX_TEX_1D; break;
+   case 1: ttype = A5XX_TEX_2D; break;
+   case 2: ttype = A5XX_TEX_3D; break;
+   case 3: ttype = A5XX_TEX_CUBE; break;
+   default: ttype = A5XX_TEX_2D; break;
+   }
+
+   /* Optional TEX_CONST for imageLoad() */
+   if (tex_slot >= 0) {
+      const unsigned char id_swiz[4] = {
+         PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W
+      };
+      const struct util_format_description *desc =
+         util_format_description(img->format);
+      unsigned char rswiz[4];
+      util_format_compose_swizzles(desc->swizzle, id_swiz, rswiz);
+
+      emit_pkt7(&b, CP_LOAD_STATE4, 3 + 12);
+      emit(&b, CP_LOAD_STATE4_0_DST_OFF((uint32_t)tex_slot) |
+               CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+               CP_LOAD_STATE4_0_STATE_BLOCK(texsb) |
+               CP_LOAD_STATE4_0_NUM_UNIT(1));
+      emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+               CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+
+      emit(&b, A5XX_TEX_CONST_0_FMT(fmt) |
+               A5XX_TEX_CONST_0_TILE_MODE((enum a5xx_tile_mode)img->tile_mode) |
+               A5XX_TEX_CONST_0_SWIZ_X(swiz_to_a5xx(rswiz[0])) |
+               A5XX_TEX_CONST_0_SWIZ_Y(swiz_to_a5xx(rswiz[1])) |
+               A5XX_TEX_CONST_0_SWIZ_Z(swiz_to_a5xx(rswiz[2])) |
+               A5XX_TEX_CONST_0_SWIZ_W(swiz_to_a5xx(rswiz[3])) |
+               (srgb ? A5XX_TEX_CONST_0_SRGB : 0));
+      emit(&b, A5XX_TEX_CONST_1_WIDTH(img->width) |
+               A5XX_TEX_CONST_1_HEIGHT(img->height));
+      emit(&b, A5XX_TEX_CONST_2_PITCHALIGN(img->pitchalign > 6 ? img->pitchalign - 6 : 0) |
+               A5XX_TEX_CONST_2_TYPE(ttype) |
+               A5XX_TEX_CONST_2_PITCH(img->pitch));
+      emit(&b, A5XX_TEX_CONST_3_ARRAY_PITCH(img->array_pitch));
+      emit(&b, (uint32_t)img->iova);
+      emit(&b, (uint32_t)(img->iova >> 32) | A5XX_TEX_CONST_5_DEPTH(img->depth));
+      for (int i = 0; i < 6; i++)
+         emit(&b, 0);
+   }
+
+   /* SSBO slot for imageStore() */
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(ssbo_slot) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(imgsb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(1));
+   emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+            CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   emit(&b, A5XX_SSBO_1_0_FMT(fmt) | A5XX_SSBO_1_0_WIDTH(img->width));
+   emit(&b, A5XX_SSBO_1_1_HEIGHT(img->height) |
+            A5XX_SSBO_1_1_DEPTH(img->depth));
+
+   emit_pkt7(&b, CP_LOAD_STATE4, 3 + 2);
+   emit(&b, CP_LOAD_STATE4_0_DST_OFF(ssbo_slot) |
+            CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+            CP_LOAD_STATE4_0_STATE_BLOCK(imgsb) |
+            CP_LOAD_STATE4_0_NUM_UNIT(1));
+   emit(&b, CP_LOAD_STATE4_1_STATE_TYPE(ST4_UBO) |
+            CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   emit(&b, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+   emit_qw(&b, img->iova);
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_cs_dispatch(uint32_t *out,
+                            const uint32_t local_size[3],
+                            const uint32_t num_groups[3],
+                            bool indirect,
+                            uint64_t indirect_iova,
+                            uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t lx = local_size[0] ? local_size[0] : 1;
+   const uint32_t ly = local_size[1] ? local_size[1] : 1;
+   const uint32_t lz = local_size[2] ? local_size[2] : 1;
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_CS_NDRANGE_0, 7);
+   emit(&b, A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(3) |
+            A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX(lx - 1) |
+            A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY(ly - 1) |
+            A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ(lz - 1));
+   emit(&b, A5XX_HLSQ_CS_NDRANGE_1_GLOBALSIZE_X(lx * num_groups[0]));
+   emit(&b, 0);
+   emit(&b, A5XX_HLSQ_CS_NDRANGE_3_GLOBALSIZE_Y(ly * num_groups[1]));
+   emit(&b, 0);
+   emit(&b, A5XX_HLSQ_CS_NDRANGE_5_GLOBALSIZE_Z(lz * num_groups[2]));
+   emit(&b, 0);
+
+   emit_pkt4(&b, REG_A5XX_HLSQ_CS_KERNEL_GROUP_X, 3);
+   emit(&b, 1);
+   emit(&b, 1);
+   emit(&b, 1);
+
+   if (indirect) {
+      emit_wfi(&b);
+      emit_event(&b, CACHE_FLUSH_TS, ts_iova, true);
+      emit_cache_flush(&b);
+      emit_pkt7(&b, CP_EXEC_CS_INDIRECT, 4);
+      emit(&b, 0x00000000);
+      emit_qw(&b, indirect_iova);
+      emit(&b, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(lx - 1) |
+               A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1) |
+               A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1));
+   } else {
+      emit_pkt7(&b, CP_EXEC_CS, 4);
+      emit(&b, 0x00000000);
+      emit(&b, CP_EXEC_CS_1_NGROUPS_X(num_groups[0]));
+      emit(&b, CP_EXEC_CS_2_NGROUPS_Y(num_groups[1]));
+      emit(&b, CP_EXEC_CS_3_NGROUPS_Z(num_groups[2]));
    }
 
    return (uint32_t)(b.cur - b.start);
