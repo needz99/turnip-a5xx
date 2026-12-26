@@ -40,13 +40,14 @@ void tu_a5xx_install_device_entrypoints(struct vk_device_dispatch_table *dt);
 void tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt);
 
 void tu_a5xx_cmd_reset_pipeline_state(struct tu_cmd_buffer *cmd);
+void tu_a5xx_cmd_invalidate_draw_cache(struct tu_cmd_buffer *cmd);
 void tu_a5xx_device_finish_pipeline(struct tu_device *device);
 
 bool tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd);
 void tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd);
 void tu_a5xx_rp_end(struct tu_cmd_buffer *cmd);
 void tu_a5xx_emit_rp_clears_bypass(struct tu_cmd_buffer *cmd, uint32_t subpass_idx);
-bool tu_a5xx_alloc_scratch(struct tu_device *dev,
+bool tu_a5xx_alloc_scratch(struct tu_cmd_buffer *cmd,
                            uint32_t size,
                            uint32_t align_bytes,
                            void **cpu_out,

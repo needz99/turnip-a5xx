@@ -56,6 +56,7 @@ a5xx_flush_all(struct tu_cmd_buffer *cmd)
    tu_cs_reserve(cs, A5XX_MAX_FLUSH_DWORDS);
    uint32_t n = tu_a5xx_hw_emit_flush_all(cs->cur, a5xx_ts_iova(cmd->device));
    cs->cur += n;
+   tu_a5xx_cmd_invalidate_draw_cache(cmd);
 }
 
 static void
@@ -179,7 +180,7 @@ a5xx_emit_byte_copy_range(struct tu_cs *cs, uint64_t dst_raw, uint64_t src_raw, 
 }
 
 static void
-a5xx_copy_linear_buf_img(struct tu_device *dev,
+a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
                          struct tu_cs *cs,
                          uint64_t buf_iova, uint32_t buf_row_bytes,
                          const struct tu_image *img,
@@ -274,7 +275,7 @@ a5xx_copy_linear_buf_img(struct tu_device *dev,
       void *scpu = NULL;
       uint64_t siova = 0;
 
-      if (tu_a5xx_alloc_scratch(dev, temp_arr, 64, &scpu, &siova)) {
+      if (tu_a5xx_alloc_scratch(cmd, temp_arr, 64, &scpu, &siova)) {
          a5xx_emit_blit2d_setup(cs);
          for (uint32_t z = 0; z < slices; z++) {
             const uint32_t layer =
@@ -859,7 +860,7 @@ tu_a5xx_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
-      a5xx_copy_linear_buf_img(cmd->device, &cmd->cs, dst->vk.device_address,
+      a5xx_copy_linear_buf_img(cmd, &cmd->cs, dst->vk.device_address,
                                reg->bufferRowLength * cpp,
                                src, reg, false);
    }
@@ -906,7 +907,7 @@ tu_a5xx_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
-      a5xx_copy_linear_buf_img(cmd->device, &cmd->cs, src->vk.device_address,
+      a5xx_copy_linear_buf_img(cmd, &cmd->cs, src->vk.device_address,
                                reg->bufferRowLength * cpp,
                                dst, reg, true);
    }

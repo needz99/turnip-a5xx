@@ -41,6 +41,8 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
       .KHR_driver_properties = true,
       .KHR_get_memory_requirements2 = true,
       .KHR_maintenance1 = true,
+      .KHR_maintenance2 = true,
+      .KHR_multiview = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef TU_USE_WSI_PLATFORM
       .KHR_swapchain = true,
@@ -191,6 +193,11 @@ tu_a5xx_get_properties(struct tu_physical_device *pdevice,
    props->optimalBufferCopyOffsetAlignment = 128;
    props->optimalBufferCopyRowPitchAlignment = 128;
    props->nonCoherentAtomSize = 64;
+
+   /* VK_KHR_maintenance2 / VK_KHR_multiview (required by KHR_create_renderpass2) */
+   props->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+   props->maxMultiviewViewCount = 0;
+   props->maxMultiviewInstanceIndex = 0;
 
    props->apiVersion = VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION);
    props->driverVersion = vk_get_driver_version();
