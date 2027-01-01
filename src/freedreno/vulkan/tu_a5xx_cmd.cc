@@ -711,12 +711,83 @@ tu_a5xx_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
 }
 
 static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdCopyImage2(VkCommandBuffer commandBuffer,
+                      const VkCopyImageInfo2 *pInfo);
+
+static void
+a5xx_emit_subpass_ds_resolve(struct tu_cmd_buffer *cmd,
+                             const struct tu_subpass *subpass,
+                             const struct tu_framebuffer *fb)
+{
+   if (!subpass || !fb || !subpass->resolve_depth_stencil || !subpass->resolve_count)
+      return;
+   const uint32_t src_idx = subpass->depth_stencil_attachment.attachment;
+   const uint32_t dst_idx = subpass->resolve_attachments[subpass->resolve_count - 1].attachment;
+   if (src_idx == VK_ATTACHMENT_UNUSED || dst_idx == VK_ATTACHMENT_UNUSED ||
+       src_idx >= fb->attachment_count || dst_idx >= fb->attachment_count)
+      return;
+   const struct tu_image_view *siv = fb->attachments[src_idx];
+   const struct tu_image_view *div = fb->attachments[dst_idx];
+   if (!siv || !div || !siv->image || !div->image)
+      return;
+   if (siv->image == div->image &&
+       siv->vk.base_mip_level == div->vk.base_mip_level &&
+       siv->vk.base_array_layer == div->vk.base_array_layer)
+      return;
+
+   const uint32_t w = MIN2(fb->width,
+                           MIN2(u_minify(siv->image->vk.extent.width, siv->vk.base_mip_level),
+                                u_minify(div->image->vk.extent.width, div->vk.base_mip_level)));
+   const uint32_t h = MIN2(fb->height,
+                           MIN2(u_minify(siv->image->vk.extent.height, siv->vk.base_mip_level),
+                                u_minify(div->image->vk.extent.height, div->vk.base_mip_level)));
+   if (!w || !h)
+      return;
+
+   tu_cs_reserve(&cmd->cs, A5XX_MAX_FLUSH_DWORDS);
+   cmd->cs.cur += tu_a5xx_hw_emit_flush_all(cmd->cs.cur, a5xx_ts_iova(cmd->device));
+
+   const uint32_t layers = MIN2(siv->vk.layer_count, div->vk.layer_count);
+   const VkImageCopy2 reg = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = siv->vk.aspects,
+         .mipLevel = siv->vk.base_mip_level,
+         .baseArrayLayer = siv->vk.base_array_layer,
+         .layerCount = layers,
+      },
+      .dstSubresource = {
+         .aspectMask = div->vk.aspects,
+         .mipLevel = div->vk.base_mip_level,
+         .baseArrayLayer = div->vk.base_array_layer,
+         .layerCount = layers,
+      },
+      .extent = { w, h, 1 },
+   };
+   const VkCopyImageInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = tu_image_to_handle(siv->image),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = tu_image_to_handle(div->image),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &reg,
+   };
+   tu_a5xx_CmdCopyImage2(tu_cmd_buffer_to_handle(cmd), &info);
+
+   tu_cs_reserve(&cmd->cs, A5XX_MAX_FLUSH_DWORDS);
+   cmd->cs.cur += tu_a5xx_hw_emit_flush_all(cmd->cs.cur, a5xx_ts_iova(cmd->device));
+   tu_a5xx_cmd_invalidate_draw_cache(cmd);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
 tu_a5xx_CmdNextSubpass2(VkCommandBuffer commandBuffer,
                         const VkSubpassBeginInfo *pSubpassBeginInfo,
                         const VkSubpassEndInfo *pSubpassEndInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    tu_a5xx_rp_flush_fallback(cmd);
+   a5xx_emit_subpass_ds_resolve(cmd, cmd->state.subpass, cmd->state.framebuffer);
    const struct tu_render_pass *pass = cmd->state.pass;
    const uint32_t next_idx = (uint32_t)(cmd->state.subpass - pass->subpasses) + 1;
    if (next_idx < pass->subpass_count) {
@@ -747,6 +818,7 @@ tu_a5xx_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
    tu_a5xx_rp_end(cmd);
+   a5xx_emit_subpass_ds_resolve(cmd, cmd->state.subpass, cmd->state.framebuffer);
 
    if (cmd->state.clear_values) {
       vk_free(&cmd->vk.pool->alloc, cmd->state.clear_values);

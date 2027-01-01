@@ -38,6 +38,7 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
       .KHR_bind_memory2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_group = true,
       .KHR_driver_properties = true,
@@ -61,6 +62,7 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
       .EXT_index_type_uint8 = true,
       .EXT_physical_device_drm = !strcmp(device->instance->knl->name, "kgsl") ? false : true,
       .EXT_pipeline_creation_cache_control = true,
+      .EXT_tooling_info = true,
    } };
 }
 
@@ -231,6 +233,12 @@ tu_a5xx_get_properties(struct tu_physical_device *pdevice,
    props->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
    props->maxMultiviewViewCount = 0;
    props->maxMultiviewInstanceIndex = 0;
+
+   /* VK_KHR_depth_stencil_resolve */
+   props->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   props->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   props->independentResolveNone = false;
+   props->independentResolve = false;
 
    /* VK_EXT_custom_border_color */
    props->maxCustomBorderColorSamplers = 16;
