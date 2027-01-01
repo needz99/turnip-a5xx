@@ -38,15 +38,24 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
       .KHR_bind_memory2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_descriptor_update_template = true,
+      .KHR_device_group = true,
       .KHR_driver_properties = true,
       .KHR_get_memory_requirements2 = true,
+      .KHR_image_format_list = true,
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
+      .KHR_maintenance3 = true,
       .KHR_multiview = true,
+      .KHR_relaxed_block_layout = true,
+      .KHR_sampler_ycbcr_conversion = true,
+      .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef TU_USE_WSI_PLATFORM
       .KHR_swapchain = true,
 #endif
+      .KHR_timeline_semaphore = true,
+      .KHR_variable_pointers = true,
       .EXT_physical_device_drm = !strcmp(device->instance->knl->name, "kgsl") ? false : true,
    } };
 }
@@ -77,6 +86,9 @@ tu_a5xx_get_features(struct tu_physical_device *pdevice,
    features->fragmentStoresAndAtomics = true;
    features->shaderClipDistance = true;
    features->shaderCullDistance = true;
+
+   /* Vulkan 1.1 / timeline semaphores (handled via vk_sync in tu_knl_drm_msm) */
+   features->timelineSemaphore = true;
 }
 
 void
@@ -194,12 +206,21 @@ tu_a5xx_get_properties(struct tu_physical_device *pdevice,
    props->optimalBufferCopyRowPitchAlignment = 128;
    props->nonCoherentAtomSize = 64;
 
+   /* Vulkan 1.1 core properties */
+   props->subgroupSize = 32;
+   props->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   props->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+   props->subgroupQuadOperationsInAllStages = false;
+   props->protectedNoFault = false;
+   props->maxPerSetDescriptors = 64;
+   props->maxMemoryAllocationSize = 0xFFFFFFFFull;
+
    /* VK_KHR_maintenance2 / VK_KHR_multiview (required by KHR_create_renderpass2) */
    props->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
    props->maxMultiviewViewCount = 0;
    props->maxMultiviewInstanceIndex = 0;
 
-   props->apiVersion = VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION);
+   props->apiVersion = VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION);
    props->driverVersion = vk_get_driver_version();
    props->vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
                      pdevice->instance->drirc.debug.force_vk_vendor : 0x5143;

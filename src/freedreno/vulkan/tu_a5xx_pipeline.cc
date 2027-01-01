@@ -25,6 +25,7 @@
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_image.h"
 #include "vk_object.h"
@@ -1715,12 +1716,15 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
    }
 
    const uint32_t num_tiles = cst->rp_gmem.nbins_x * cst->rp_gmem.nbins_y;
-   /* Auto-bypass light multi-tile passes where tiling overhead exceeds savings. */
+   /* Auto-bypass light or high-draw-count non-depth multi-tile passes where
+    * tile replay/setup overhead exceeds GMEM bandwidth savings. Keep depth R/W
+    * passes (including 3D meshes like vkmark [texture]) in GMEM.
+    */
    const bool auto_sysmem = !force_gmem && num_tiles > 2 &&
       (!cst->rp_has_draws ||
-       (!cst->rp_has_depth_rw && cst->rp_draw_count <= 8 &&
-        (!cst->rp_has_blend || cst->rp_total_verts <= 48)) ||
-       (cst->rp_draw_count == 1 && !cst->rp_has_blend && cst->rp_total_verts <= 36));
+       (!cst->rp_has_depth_rw &&
+        ((cst->rp_draw_count <= 8 && (!cst->rp_has_blend || cst->rp_total_verts <= 48)) ||
+         cst->rp_draw_count >= 32)));
    if (auto_sysmem) {
       tu_a5xx_rp_flush_fallback(cmd);
       struct tu_cs *cs = &cmd->cs;
@@ -3748,6 +3752,130 @@ tu_a5xx_CmdDispatchIndirect(VkCommandBuffer _cmd,
    a5xx_emit_dispatch_common(cmd, groups, true, buf->vk.device_address + offset);
 }
 
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdDispatchBase(VkCommandBuffer _cmd,
+                        uint32_t baseGroupX,
+                        uint32_t baseGroupY,
+                        uint32_t baseGroupZ,
+                        uint32_t groupCountX,
+                        uint32_t groupCountY,
+                        uint32_t groupCountZ)
+{
+   if (baseGroupX || baseGroupY || baseGroupZ) {
+      static bool warned = false;
+      if (!warned) {
+         mesa_loge("tu-a5xx: non-zero CmdDispatchBase (%u,%u,%u) unsupported",
+                   baseGroupX, baseGroupY, baseGroupZ);
+         warned = true;
+      }
+   }
+   tu_a5xx_CmdDispatch(_cmd, groupCountX, groupCountY, groupCountZ);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_GetDescriptorSetLayoutSupport(VkDevice _dev,
+                                      const VkDescriptorSetLayoutCreateInfo *info,
+                                      VkDescriptorSetLayoutSupport *pSupport)
+{
+   uint32_t ubos = 0, texs = 0, samps = 0, ssbos = 0, imgs = 0, dyn = 0;
+   bool supported = true;
+
+   for (uint32_t i = 0; i < info->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &info->pBindings[i];
+      const uint32_t cnt = b->descriptorCount;
+      switch (b->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         dyn += cnt;
+         ubos += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         ubos += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         texs += cnt;
+         samps += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         texs += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+         samps += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         dyn += cnt;
+         ssbos += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         ssbos += cnt;
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         imgs += cnt;
+         break;
+      default:
+         supported = false;
+         break;
+      }
+   }
+
+   if (ubos > A5XX_MAX_UBO_SLOTS || texs > A5XX_MAX_TEX_SLOTS ||
+       samps > A5XX_MAX_SAMP_SLOTS || ssbos > A5XX_MAX_SSBO_SLOTS ||
+       imgs > A5XX_MAX_IMG_SLOTS || dyn > A5XX_MAX_DYN_OFFSETS) {
+      supported = false;
+   }
+   pSupport->supported = supported;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_UpdateDescriptorSetWithTemplate(VkDevice _dev,
+                                        VkDescriptorSet descriptorSet,
+                                        VkDescriptorUpdateTemplate _template,
+                                        const void *pData)
+{
+   VK_FROM_HANDLE(vk_descriptor_update_template, templ, _template);
+   if (!templ || !pData)
+      return;
+
+   for (uint32_t i = 0; i < templ->entry_count; i++) {
+      const struct vk_descriptor_template_entry *e = &templ->entries[i];
+      for (uint32_t j = 0; j < e->array_count; j++) {
+         const uint8_t *src = static_cast<const uint8_t *>(pData) + e->offset + j * e->stride;
+         VkWriteDescriptorSet w = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = descriptorSet,
+            .dstBinding = e->binding,
+            .dstArrayElement = e->array_element + j,
+            .descriptorCount = 1,
+            .descriptorType = e->type,
+         };
+         switch (e->type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            w.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo *>(src);
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            w.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>(src);
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            w.pTexelBufferView = reinterpret_cast<const VkBufferView *>(src);
+            break;
+         default:
+            continue;
+         }
+         tu_a5xx_UpdateDescriptorSets(_dev, 1, &w, 0, NULL);
+      }
+   }
+}
+
 
 /* ---- Internal NIR-built scaled/flipped color blit pipeline ---- */
 
@@ -4137,6 +4265,14 @@ tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt)
    dt->AllocateDescriptorSets = tu_a5xx_AllocateDescriptorSets;
    dt->FreeDescriptorSets = tu_a5xx_FreeDescriptorSets;
    dt->UpdateDescriptorSets = tu_a5xx_UpdateDescriptorSets;
+   dt->GetDescriptorSetLayoutSupport = tu_a5xx_GetDescriptorSetLayoutSupport;
+   dt->GetDescriptorSetLayoutSupportKHR = tu_a5xx_GetDescriptorSetLayoutSupport;
+   dt->CreateDescriptorUpdateTemplate = vk_common_CreateDescriptorUpdateTemplate;
+   dt->CreateDescriptorUpdateTemplateKHR = vk_common_CreateDescriptorUpdateTemplate;
+   dt->DestroyDescriptorUpdateTemplate = vk_common_DestroyDescriptorUpdateTemplate;
+   dt->DestroyDescriptorUpdateTemplateKHR = vk_common_DestroyDescriptorUpdateTemplate;
+   dt->UpdateDescriptorSetWithTemplate = tu_a5xx_UpdateDescriptorSetWithTemplate;
+   dt->UpdateDescriptorSetWithTemplateKHR = tu_a5xx_UpdateDescriptorSetWithTemplate;
    dt->CreateGraphicsPipelines = tu_a5xx_CreateGraphicsPipelines;
    dt->DestroyPipeline = tu_a5xx_DestroyPipeline;
    dt->ResetCommandBuffer = tu_a5xx_ResetCommandBuffer;
@@ -4162,5 +4298,7 @@ tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdDrawIndexedIndirect = tu_a5xx_CmdDrawIndexedIndirect;
    dt->CreateComputePipelines = tu_a5xx_CreateComputePipelines;
    dt->CmdDispatch = tu_a5xx_CmdDispatch;
+   dt->CmdDispatchBase = tu_a5xx_CmdDispatchBase;
+   dt->CmdDispatchBaseKHR = tu_a5xx_CmdDispatchBase;
    dt->CmdDispatchIndirect = tu_a5xx_CmdDispatchIndirect;
 }
