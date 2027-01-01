@@ -240,32 +240,89 @@ a5xx_pipe2vtx(enum pipe_format format)
    switch (format) {
    case PIPE_FORMAT_R8_UNORM: return VFMT5_8_UNORM;
    case PIPE_FORMAT_R8_SNORM: return VFMT5_8_SNORM;
-   case PIPE_FORMAT_R8_UINT: return VFMT5_8_UINT;
-   case PIPE_FORMAT_R8_SINT: return VFMT5_8_SINT;
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_USCALED:
+      return VFMT5_8_UINT;
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8_SSCALED:
+      return VFMT5_8_SINT;
    case PIPE_FORMAT_R8G8_UNORM: return VFMT5_8_8_UNORM;
    case PIPE_FORMAT_R8G8_SNORM: return VFMT5_8_8_SNORM;
-   case PIPE_FORMAT_R8G8_UINT: return VFMT5_8_8_UINT;
-   case PIPE_FORMAT_R8G8_SINT: return VFMT5_8_8_SINT;
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_USCALED:
+      return VFMT5_8_8_UINT;
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8_SSCALED:
+      return VFMT5_8_8_SINT;
+   case PIPE_FORMAT_R8G8B8_UNORM: return VFMT5_8_8_8_UNORM;
+   case PIPE_FORMAT_R8G8B8_SNORM: return VFMT5_8_8_8_SNORM;
+   case PIPE_FORMAT_R8G8B8_UINT:
+   case PIPE_FORMAT_R8G8B8_USCALED:
+      return VFMT5_8_8_8_UINT;
+   case PIPE_FORMAT_R8G8B8_SINT:
+   case PIPE_FORMAT_R8G8B8_SSCALED:
+      return VFMT5_8_8_8_SINT;
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return VFMT5_8_8_8_8_UNORM;
    case PIPE_FORMAT_R8G8B8A8_SNORM: return VFMT5_8_8_8_8_SNORM;
-   case PIPE_FORMAT_R8G8B8A8_UINT: return VFMT5_8_8_8_8_UINT;
-   case PIPE_FORMAT_R8G8B8A8_SINT: return VFMT5_8_8_8_8_SINT;
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_USCALED:
+      return VFMT5_8_8_8_8_UINT;
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_SSCALED:
+      return VFMT5_8_8_8_8_SINT;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+      return VFMT5_10_10_10_2_UNORM;
+   case PIPE_FORMAT_R10G10B10A2_SNORM:
+   case PIPE_FORMAT_B10G10R10A2_SNORM:
+      return VFMT5_10_10_10_2_SNORM;
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+   case PIPE_FORMAT_R10G10B10A2_USCALED:
+   case PIPE_FORMAT_B10G10R10A2_USCALED:
+      return VFMT5_10_10_10_2_UINT;
+   case PIPE_FORMAT_R10G10B10A2_SINT:
+   case PIPE_FORMAT_B10G10R10A2_SINT:
+   case PIPE_FORMAT_R10G10B10A2_SSCALED:
+   case PIPE_FORMAT_B10G10R10A2_SSCALED:
+      return VFMT5_10_10_10_2_SINT;
    case PIPE_FORMAT_R16_UNORM: return VFMT5_16_UNORM;
    case PIPE_FORMAT_R16_SNORM: return VFMT5_16_SNORM;
-   case PIPE_FORMAT_R16_UINT: return VFMT5_16_UINT;
-   case PIPE_FORMAT_R16_SINT: return VFMT5_16_SINT;
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_USCALED:
+      return VFMT5_16_UINT;
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_SSCALED:
+      return VFMT5_16_SINT;
    case PIPE_FORMAT_R16_FLOAT: return VFMT5_16_FLOAT;
    case PIPE_FORMAT_R16G16_UNORM: return VFMT5_16_16_UNORM;
    case PIPE_FORMAT_R16G16_SNORM: return VFMT5_16_16_SNORM;
-   case PIPE_FORMAT_R16G16_UINT: return VFMT5_16_16_UINT;
-   case PIPE_FORMAT_R16G16_SINT: return VFMT5_16_16_SINT;
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_USCALED:
+      return VFMT5_16_16_UINT;
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_SSCALED:
+      return VFMT5_16_16_SINT;
    case PIPE_FORMAT_R16G16_FLOAT: return VFMT5_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16B16_UNORM: return VFMT5_16_16_16_UNORM;
+   case PIPE_FORMAT_R16G16B16_SNORM: return VFMT5_16_16_16_SNORM;
+   case PIPE_FORMAT_R16G16B16_UINT:
+   case PIPE_FORMAT_R16G16B16_USCALED:
+      return VFMT5_16_16_16_UINT;
+   case PIPE_FORMAT_R16G16B16_SINT:
+   case PIPE_FORMAT_R16G16B16_SSCALED:
+      return VFMT5_16_16_16_SINT;
+   case PIPE_FORMAT_R16G16B16_FLOAT: return VFMT5_16_16_16_FLOAT;
    case PIPE_FORMAT_R16G16B16A16_UNORM: return VFMT5_16_16_16_16_UNORM;
    case PIPE_FORMAT_R16G16B16A16_SNORM: return VFMT5_16_16_16_16_SNORM;
-   case PIPE_FORMAT_R16G16B16A16_UINT: return VFMT5_16_16_16_16_UINT;
-   case PIPE_FORMAT_R16G16B16A16_SINT: return VFMT5_16_16_16_16_SINT;
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_USCALED:
+      return VFMT5_16_16_16_16_UINT;
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_SSCALED:
+      return VFMT5_16_16_16_16_SINT;
    case PIPE_FORMAT_R16G16B16A16_FLOAT: return VFMT5_16_16_16_16_FLOAT;
    case PIPE_FORMAT_R32_FLOAT: return VFMT5_32_FLOAT;
    case PIPE_FORMAT_R32_UINT: return VFMT5_32_UINT;
@@ -337,23 +394,40 @@ a5xx_pipe2tex(enum pipe_format format)
    case PIPE_FORMAT_R16_UINT: return TFMT5_16_UINT;
    case PIPE_FORMAT_R16_SINT: return TFMT5_16_SINT;
    case PIPE_FORMAT_R16G16_UNORM: return TFMT5_16_16_UNORM;
+   case PIPE_FORMAT_R16G16_SNORM: return TFMT5_16_16_SNORM;
    case PIPE_FORMAT_R16G16_FLOAT: return TFMT5_16_16_FLOAT;
-   case PIPE_FORMAT_R16G16B16A16_FLOAT: return TFMT5_16_16_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16_UINT: return TFMT5_16_16_UINT;
+   case PIPE_FORMAT_R16G16_SINT: return TFMT5_16_16_SINT;
    case PIPE_FORMAT_R16G16B16A16_UNORM: return TFMT5_16_16_16_16_UNORM;
+   case PIPE_FORMAT_R16G16B16A16_SNORM: return TFMT5_16_16_16_16_SNORM;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: return TFMT5_16_16_16_16_FLOAT;
+   case PIPE_FORMAT_R16G16B16A16_UINT: return TFMT5_16_16_16_16_UINT;
+   case PIPE_FORMAT_R16G16B16A16_SINT: return TFMT5_16_16_16_16_SINT;
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_Z32_FLOAT:
       return TFMT5_32_FLOAT;
    case PIPE_FORMAT_R32_UINT: return TFMT5_32_UINT;
    case PIPE_FORMAT_R32_SINT: return TFMT5_32_SINT;
    case PIPE_FORMAT_R32G32_FLOAT: return TFMT5_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32_UINT: return TFMT5_32_32_UINT;
+   case PIPE_FORMAT_R32G32_SINT: return TFMT5_32_32_SINT;
+   case PIPE_FORMAT_R32G32B32_FLOAT: return TFMT5_32_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32B32_UINT: return TFMT5_32_32_32_UINT;
+   case PIPE_FORMAT_R32G32B32_SINT: return TFMT5_32_32_32_SINT;
    case PIPE_FORMAT_R32G32B32A32_FLOAT: return TFMT5_32_32_32_32_FLOAT;
+   case PIPE_FORMAT_R32G32B32A32_UINT: return TFMT5_32_32_32_32_UINT;
+   case PIPE_FORMAT_R32G32B32A32_SINT: return TFMT5_32_32_32_32_SINT;
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_Z24X8_UNORM:
       return TFMT5_X8Z24_UNORM;
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_B10G10R10A2_UNORM:
       return TFMT5_10_10_10_2_UNORM;
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+      return TFMT5_10_10_10_2_UINT;
    case PIPE_FORMAT_R11G11B10_FLOAT: return TFMT5_11_11_10_FLOAT;
+   case PIPE_FORMAT_R9G9B9E5_FLOAT: return TFMT5_9_9_9_E5_FLOAT;
    default:
       return TFMT5_NONE;
    }
@@ -2184,6 +2258,45 @@ tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
    out->texconst[4] = (uint32_t)iova;
    out->texconst[5] = (uint32_t)(iova >> 32) |
                       A5XX_TEX_CONST_5_DEPTH(depth_or_layers);
+   out->iova = iova;
+   return true;
+}
+
+bool
+tu_a5xx_hw_pack_buffer_view(struct tu_a5xx_hw_tex_view *out,
+                            enum pipe_format pfmt,
+                            uint64_t iova,
+                            uint64_t size_bytes)
+{
+   memset(out, 0, sizeof(*out));
+   const enum a5xx_tex_fmt fmt = a5xx_pipe2tex(pfmt);
+   const uint32_t bs = util_format_get_blocksize(pfmt);
+   if (fmt == TFMT5_NONE || bs == 0)
+      return false;
+
+   uint64_t elements = size_bytes / bs;
+   const uint64_t max_elems = (1ull << 27);
+   if (elements > max_elems)
+      elements = max_elems;
+
+   const struct util_format_description *desc = util_format_description(pfmt);
+   out->texconst[0] =
+      A5XX_TEX_CONST_0_TILE_MODE(TILE5_LINEAR) |
+      A5XX_TEX_CONST_0_FMT(fmt) |
+      A5XX_TEX_CONST_0_SAMPLES(MSAA_ONE) |
+      A5XX_TEX_CONST_0_SWIZ_X(swiz_to_a5xx(desc->swizzle[0])) |
+      A5XX_TEX_CONST_0_SWIZ_Y(swiz_to_a5xx(desc->swizzle[1])) |
+      A5XX_TEX_CONST_0_SWIZ_Z(swiz_to_a5xx(desc->swizzle[2])) |
+      A5XX_TEX_CONST_0_SWIZ_W(swiz_to_a5xx(desc->swizzle[3])) |
+      COND(util_format_is_srgb(pfmt), A5XX_TEX_CONST_0_SRGB);
+
+   out->texconst[1] = A5XX_TEX_CONST_1_WIDTH((uint32_t)(elements & 0x7fff)) |
+                      A5XX_TEX_CONST_1_HEIGHT((uint32_t)(elements >> 15));
+   out->texconst[2] = A5XX_TEX_CONST_2_BUFFER |
+                      A5XX_TEX_CONST_2_TYPE(A5XX_TEX_BUFFER);
+   out->texconst[3] = 0;
+   out->texconst[4] = (uint32_t)iova;
+   out->texconst[5] = (uint32_t)(iova >> 32);
    out->iova = iova;
    return true;
 }

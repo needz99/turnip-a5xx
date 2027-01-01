@@ -375,6 +375,11 @@ bool tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
                               uint64_t iova,
                               const unsigned char swiz[4]);
 
+bool tu_a5xx_hw_pack_buffer_view(struct tu_a5xx_hw_tex_view *out,
+                                 enum pipe_format pfmt,
+                                 uint64_t iova,
+                                 uint64_t size_bytes);
+
 void tu_a5xx_hw_pack_border_color(void *dst128,
                                   const struct tu_a5xx_hw_sampler *samp);
 

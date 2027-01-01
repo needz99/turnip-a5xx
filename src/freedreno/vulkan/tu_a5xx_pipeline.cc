@@ -32,6 +32,7 @@
 #include "vk_pipeline.h"
 
 #include "tu_buffer.h"
+#include "tu_buffer_view.h"
 #include "tu_cmd_buffer.h"
 #include "tu_cs.h"
 #include "tu_device.h"
@@ -2406,6 +2407,8 @@ tu_a5xx_CreateDescriptorSetLayout(VkDevice _dev,
          l->samp_count += b->descriptorCount;
          break;
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
          dl->tex_base = l->tex_count;
          dl->tex_count = b->descriptorCount;
          l->tex_count += b->descriptorCount;
@@ -2712,7 +2715,8 @@ tu_a5xx_UpdateDescriptorSets(VkDevice _dev,
             break;
          }
          case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
             uint32_t tslot = bl->tex_base + elem;
             if (tslot < A5XX_MAX_TEX_SLOTS && w->pImageInfo && w->pImageInfo[k].imageView) {
                VK_FROM_HANDLE(tu_image_view, iv, w->pImageInfo[k].imageView);
@@ -2726,6 +2730,27 @@ tu_a5xx_UpdateDescriptorSets(VkDevice _dev,
                   VK_FROM_HANDLE(tu_a5xx_sampler, s, w->pImageInfo[k].sampler);
                   ds->samp[sslot] = s->hw;
                   ds->samp_valid[sslot] = true;
+               }
+            }
+            break;
+         }
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
+            uint32_t tslot = bl->tex_base + elem;
+            if (tslot < A5XX_MAX_TEX_SLOTS && w->pTexelBufferView && w->pTexelBufferView[k]) {
+               VK_FROM_HANDLE(tu_buffer_view, bv, w->pTexelBufferView[k]);
+               if (bv->buffer) {
+                  const enum pipe_format pfmt = vk_format_to_pipe_format(bv->vk.format);
+                  uint64_t range = bv->vk.range;
+                  if (range == VK_WHOLE_SIZE && bv->buffer->vk.size > bv->vk.offset)
+                     range = bv->buffer->vk.size - bv->vk.offset;
+                  if (tu_a5xx_hw_pack_buffer_view(&ds->tex[tslot], pfmt,
+                                                  bv->buffer->vk.device_address + bv->vk.offset,
+                                                  range)) {
+                     ds->tex_valid[tslot] = true;
+                  } else {
+                     mesa_loge("tu-a5xx: unsupported texel buffer format %s",
+                               util_format_name(pfmt));
+                  }
                }
             }
             break;
@@ -2793,6 +2818,7 @@ tu_a5xx_UpdateDescriptorSets(VkDevice _dev,
       VK_FROM_HANDLE(tu_a5xx_desc_set, dst, c->dstSet);
       if (!src || !dst || !src->layout || !dst->layout)
          continue;
+      dst->gen++;
       const struct tu_a5xx_desc_binding *sbl = find_binding(src->layout, c->srcBinding);
       const struct tu_a5xx_desc_binding *dbl = find_binding(dst->layout, c->dstBinding);
       if (!sbl || !dbl)
