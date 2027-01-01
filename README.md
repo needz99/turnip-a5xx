@@ -2,7 +2,7 @@
 
 [![AI-Assisted](https://img.shields.io/badge/development-AI--Assisted-blueviolet)](#ai-assisted-development-notice)
 [![Upstream Base](https://img.shields.io/badge/Mesa%20Base-26.3.2-blue)](https://gitlab.freedesktop.org/mesa/mesa)
-[![Vulkan](https://img.shields.io/badge/Vulkan-1.0.363%20%2B%206%20KHR-brightgreen)](#milestone-progress-branch-a5xx-vulkan-wip)
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.1.363%20%2B%20KHR-brightgreen)](#milestone-progress-branch-a5xx-vulkan-wip)
 [![Target GPU](https://img.shields.io/badge/Adreno-5xx%20%2F%20A506-green)](#target-hardware)
 [![Kernel](https://img.shields.io/badge/DRM%2FKMD-msm%20(mainline)-orange)](#target-hardware)
 
@@ -12,14 +12,14 @@ Experimental **Vulkan (Turnip `a5xx` bring-up)** and **tuned Freedreno (`a5xx`)*
 > ### AI-Assisted Development Notice
 > This repository is **AI-assisted** (`ai-assisted`): code exploration, patch drafting, and boilerplate generation are performed with AI tooling under human supervision, hardware debugging, and on-device testing on physical Adreno 506 silicon.
 >
-> **Status:** Experimental bring-up (`a5xx-vulkan-wip`). Vulkan 1.0 Core + 6 `VK_KHR` extensions render `vkcube --validate`, `vkmark`, and RetroArch XMB on `FD506` with zero GPU/IOMMU faults in tests. Contributions, code reviews, register corrections, and reports from other `a5xx` users are very welcome!
+> **Status:** Experimental bring-up (`a5xx-vulkan-wip`). Vulkan `1.1.363` renders `vkcube --validate`, `vkmark`, RetroArch XMB, PPSSPP (`rROOTAGE`, `Cave Story`), and Azahar 3DS (*Digimon World Re-Digitize Decode*) on `FD506` with zero GPU/IOMMU faults in tests. Contributions, code reviews, register corrections, and reports from other `a5xx` users are very welcome!
 
 ---
 
 ## Branches
 
 - **`main`** (`76ccaf1`): Mesa 26.3.2 base with tuned Gallium `fd5` fixes (`TILE5_3` swap/linear demotion, LRZ hardening, GMEM alignment, DRM modifier handling).
-- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M13** on top of `main`).
+- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M16** on top of `main`).
 
 ---
 
@@ -56,20 +56,24 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 - [x] **M11 (`27a8daf`):** Fix `BLIT2D` `ARRAY_PITCH` overfetch IOMMU fault & auto-sysmem GMEM heuristic
 - [x] **M12 (`cfac29e`):** `Z32_FLOAT` GMEM, `RB_CCU_CNTL` `BYPASS` fix & 6 `VK_KHR` extensions (`bind_memory2`, `create_renderpass2`, `dedicated_allocation`, `get_memory_requirements2`, `maintenance1`, `storage_buffer_storage_class`)
 - [x] **M13 (`5a94b77`):** `TILE5_3` optimal 2D textures & color render targets (canonical `WZYX` swizzle/clear swap handling & unaligned scratch staging)
+- [x] **M14 (`ccb2971`):** `pipeline_mutex` for parallel shader compilation, `KHR_maintenance2` + `KHR_multiview` (`KHR_create_renderpass2` deps), recycled cmdbuf upload arena (max 32 chunks) & `a5xx_draw_cache` state dirty-tracking
+- [x] **M15 (`c937225`):** Vulkan `1.1.363` core, `KHR_timeline_semaphore` (`vk_sync`), VK 1.1 properties/overrides & `auto_sysmem` heuristic fix (keep `depth_rw` passes in GMEM)
+- [x] **M16 (`798e9c6`):** Symmetric 16-bit packed UNORM formats (`R4G4B4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `R5G5B5A1`) fixing Azahar 3DS scaled `CmdBlitImage` on `VK_FORMAT_R4G4B4A4_UNORM_PACK16`
 
 ---
 
-## Verified Test Results (`FD506`, M13)
+## Verified Test Results (`FD506`, M16)
 
-- **Driver identity:** `driverName = turnip-a5xx`, `apiVersion = 1.0.363`, `driverVersion = 26.3.2`
+- **Driver identity:** `driverName = turnip-a5xx`, `apiVersion = 1.1.363`, `driverVersion = 26.3.2`
 - **Correctness suites (zero `dmesg` GPU/IOMMU faults):**
-  - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1` (`RGBA8`/`BGRA8` 512×512 & 128×128 round-trip/sample/swap, unaligned `bufferOffset`, mipmaps crossing `w < 64` linear fallback, `LOAD_OP_LOAD` + blend + `D24S8` + scaled `CmdBlitImage`, `STORAGE` & `A2B10G10R10` linear fallbacks)
+  - `test_m16`: **16/16 PASS** (`R4G4B4A4`, `B4G4R4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `B5G6R5`, `A1R5G5B5`, `A1B5G5R5` × `LINEAR`/`TILE5_3`, GMEM & `NO_GMEM`: copy round-trip, scaled blit, `vkCmdClearColorImage`, RP `LOAD_OP_CLEAR`)
+  - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1`
   - `test_gmem`: **7/7 PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1`
   - `test_m12`: **PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1` (`KHR` exts, `RenderPass2`, negative viewport height)
-  - `vkcube --validate` and RetroArch XMB (`RGB565` swapchain): clean
+  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* dual-screen Bandai Namco / Bandai logo rendered cleanly via `~/.var/app/org.azahar_emu.Azahar/config/vulkan/icd.d/00-turnip-a5xx.json`)
 - **Headless 1080p benchmarks** *(use `--winsys headless`; Xorg present overhead caps XCB `vkmark`)*:
-  - `1080p 16L blend+D32_SFLOAT`: **32.39 FPS (30.870 ms/frame)**
-  - `vkmark --winsys headless -s 1920x1080`: Score **434** (`TILE5_3` default) vs **440** (`TU_A5XX_NO_TILE5=1`); under `TU_A5XX_FORCE_GMEM=1`, both tie at Score **384** on the 4-scene subset (`effect2d`, `desktop`, `texture`, `clear`) — and `[texture]` jumps from **342 FPS → 522 FPS (+52.6%)** under `FORCE_GMEM=1`!
+  - `1080p 16L blend+D32_SFLOAT`: **32.43 FPS (30.832 ms/frame)**
+  - `vkmark --winsys headless -s 1920x1080`: Score **470** (`vertex` 512/517, `texture` 532/525, `shading` 492/492/488/494, `effect2d` 235/74, `desktop` 400, `cube` 687, `clear` 667)
 
 ---
 
@@ -86,9 +90,9 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 
 ## Known Limitations & Next Steps
 
-- **Auto-sysmem heuristic tuning (M14 candidate):** `vkmark [texture]` runs **+52.6% faster** under `TU_A5XX_FORCE_GMEM=1` (`522` vs `342 FPS`), while `desktop`/`effect2d` lose ~4–7% with `TILE5_3` in sysmem bypass mode.
-- **Scratch staging lifetime:** `tu_a5xx_alloc_scratch()` currently suballocates from `ctx->uploads` (safe for async command buffers, but long-running apps doing repeated unaligned `TILE5_3` copies will eventually need per-frame recycling/ring buffering).
-- **Planned:** LRZ acceleration for `Z16`/`Z24`, Vulkan 1.1 capability audit, and real-world app testing (e.g., PPSSPP).
+- **Missing optional Vulkan extensions used by modern emulators:** `VK_EXT_extended_dynamic_state`, `VK_EXT_index_type_uint8`, `VK_EXT_custom_border_color`, `VK_KHR_depth_stencil_resolve`, `VK_EXT_shader_stencil_export`.
+- **Unmapped linear `1_5_5_5` formats:** `PIPE_FORMAT_A1R5G5B5_UNORM` / `PIPE_FORMAT_A1B5G5R5_UNORM` (no `TFMT5_1_5_5_5_UNORM` entry in `a5xx.xml`).
+- **Planned:** Deeper Azahar 3DS gameplay verification, LRZ acceleration for `Z16`/`Z24`, and additional Vulkan 1.1+ / `VK_EXT` extensions.
 
 ---
 
