@@ -239,6 +239,7 @@ struct tu_a5xx_dev_ctx {
    struct tu_a5xx_pipeline *blit_pipe[3]; /* 0=float, 1=uint, 2=sint */
    struct tu_bo *vsc_size_bo;
    struct tu_bo *vsc_pipe_bo;
+   struct tu_bo *lrz_bo;
 };
 
 struct a5xx_draw_cache {
@@ -255,6 +256,7 @@ struct a5xx_draw_cache {
    float blend_color[4];
    struct tu_a5xx_hw_zsa zsa;
    bool zsa_is_int;
+   uint32_t lrz_cntl;
    VkViewport vp;
    VkRect2D sc;
    uint32_t hw_attr_count;
@@ -359,6 +361,18 @@ struct tu_a5xx_cmd_state {
    uint32_t **rp_vis_dwords;
    uint32_t rp_vis_count;
    uint32_t rp_vis_cap;
+   bool rp_lrz_enabled;
+   bool rp_lrz_valid;
+   int rp_lrz_dir;
+   uint32_t rp_lrz_pitch;
+   uint32_t rp_lrz_height;
+   uint32_t rp_lrz_size;
+   uint32_t **rp_lrz_dwords;
+   uint32_t rp_lrz_count;
+   uint32_t rp_lrz_cap;
+   uint32_t **rp_bin_lrz_dwords;
+   uint32_t rp_bin_lrz_count;
+   uint32_t rp_bin_lrz_cap;
 };
 
 static pthread_mutex_t g_a5xx_map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -411,6 +425,8 @@ tu_a5xx_device_finish_pipeline(struct tu_device *dev)
       tu_bo_finish(dev, ctx->vsc_size_bo);
    if (ctx->vsc_pipe_bo)
       tu_bo_finish(dev, ctx->vsc_pipe_bo);
+   if (ctx->lrz_bo)
+      tu_bo_finish(dev, ctx->lrz_bo);
    list_for_each_entry_safe(struct tu_a5xx_upload_chunk, ch, &ctx->uploads, link) {
       list_del(&ch->link);
       tu_bo_finish(dev, ch->bo);
@@ -453,6 +469,42 @@ a5xx_ensure_vsc_bos(struct tu_device *dev,
    }
    *size_iova_out = ctx->vsc_size_bo->iova;
    *pipe_iova_out = ctx->vsc_pipe_bo->iova;
+   mtx_unlock(&ctx->lock);
+   return true;
+}
+
+static bool
+a5xx_ensure_lrz_bo(struct tu_device *dev, uint32_t needed, uint64_t *iova_out)
+{
+   struct tu_a5xx_dev_ctx *ctx = a5xx_get_dev_ctx(dev);
+   mtx_lock(&ctx->lock);
+   if (!ctx->lrz_bo || ctx->lrz_bo->size < needed) {
+      struct tu_bo *new_bo = NULL;
+      const uint32_t alloc_sz = MAX2(align(needed, 4096u), 128u * 1024u);
+      VkResult r = tu_bo_init_new(dev, NULL, &new_bo, alloc_sz,
+                                  TU_BO_ALLOC_INTERNAL_RESOURCE, "a5xx_lrz");
+      if (r != VK_SUCCESS) {
+         mtx_unlock(&ctx->lock);
+         return false;
+      }
+      if (ctx->lrz_bo) {
+         /* Keep old BO alive until device finish so in-flight GPU work stays valid. */
+         struct tu_a5xx_upload_chunk *old =
+            static_cast<struct tu_a5xx_upload_chunk *>(calloc(1, sizeof(*old)));
+         if (old) {
+            old->bo = ctx->lrz_bo;
+            old->size = ctx->lrz_bo->size;
+            old->used = old->size;
+            list_addtail(&old->link, &ctx->uploads);
+         } else {
+            tu_bo_finish(dev, new_bo);
+            mtx_unlock(&ctx->lock);
+            return false;
+         }
+      }
+      ctx->lrz_bo = new_bo;
+   }
+   *iova_out = ctx->lrz_bo->iova;
    mtx_unlock(&ctx->lock);
    return true;
 }
@@ -614,6 +666,14 @@ a5xx_cmd_release_rp_resources(struct tu_cmd_buffer *cmd, struct tu_a5xx_cmd_stat
    st->rp_vis_dwords = NULL;
    st->rp_vis_count = 0;
    st->rp_vis_cap = 0;
+   free(st->rp_lrz_dwords);
+   st->rp_lrz_dwords = NULL;
+   st->rp_lrz_count = 0;
+   st->rp_lrz_cap = 0;
+   free(st->rp_bin_lrz_dwords);
+   st->rp_bin_lrz_dwords = NULL;
+   st->rp_bin_lrz_count = 0;
+   st->rp_bin_lrz_cap = 0;
    st->cur_rp_cs = NULL;
 }
 
@@ -1526,15 +1586,48 @@ a5xx_rp_record_vis_dword(struct tu_a5xx_cmd_state *cst, uint32_t *dw)
    cst->rp_vis_dwords[cst->rp_vis_count++] = dw;
 }
 
+static void
+a5xx_rp_record_lrz_dword(uint32_t ***arr, uint32_t *cnt, uint32_t *cap, uint32_t *dw)
+{
+   if (!dw)
+      return;
+   if (*cnt == *cap) {
+      uint32_t new_cap = *cap ? *cap * 2 : 32;
+      uint32_t **tmp = static_cast<uint32_t **>(realloc(*arr, new_cap * sizeof(*tmp)));
+      if (!tmp)
+         return;
+      *arr = tmp;
+      *cap = new_cap;
+   }
+   (*arr)[(*cnt)++] = dw;
+}
+
+static void
+a5xx_rp_disable_lrz(struct tu_a5xx_cmd_state *cst)
+{
+   for (uint32_t i = 0; i < cst->rp_lrz_count; i++)
+      *cst->rp_lrz_dwords[i] = 0;
+   for (uint32_t i = 0; i < cst->rp_bin_lrz_count; i++)
+      *cst->rp_bin_lrz_dwords[i] = 0;
+   cst->rp_lrz_count = 0;
+   cst->rp_bin_lrz_count = 0;
+   cst->rp_lrz_valid = false;
+   cst->draw_cache.lrz_cntl = 0;
+   cst->bin_cache.lrz_cntl = 0;
+}
+
 bool
 tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
 {
    static int no_gmem = -1;
    static int no_binning = -1;
+   static int no_lrz = -1;
    if (no_gmem < 0)
       no_gmem = a5xx_env_flag("TU_A5XX_NO_GMEM");
    if (no_binning < 0)
       no_binning = a5xx_env_flag("TU_A5XX_NO_BINNING");
+   if (no_lrz < 0)
+      no_lrz = a5xx_env_flag("TU_A5XX_NO_LRZ");
 
    if (no_gmem)
       return false;
@@ -1601,6 +1694,7 @@ tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
    bool load_zs = false, store_zs = false, clear_d = false, clear_s = false;
    double clear_dval = 1.0;
    uint8_t clear_sval = 0;
+   uint32_t zs_lvl = 0, zs_layer = 0;
 
    if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
       const uint32_t att_idx = subpass->depth_stencil_attachment.attachment;
@@ -1610,6 +1704,8 @@ tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
       const struct fdl_layout *lay = &img->layout[0];
       const uint32_t lvl = iview->vk.base_mip_level;
       const uint32_t layer = iview->vk.base_array_layer;
+      zs_lvl = lvl;
+      zs_layer = layer;
       const enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
       if (img->vk.samples != 1 || fdl_tile_mode(lay, lvl) != 0 ||
           !tu_a5xx_hw_gmem_zs_fmt_ok(pfmt))
@@ -1685,6 +1781,23 @@ tu_a5xx_rp_begin(struct tu_cmd_buffer *cmd)
    cst->rp_clear_depth_val = clear_dval;
    cst->rp_clear_stencil_val = clear_sval;
    cst->rp_vis_count = 0;
+   cst->rp_lrz_count = 0;
+   cst->rp_bin_lrz_count = 0;
+   cst->rp_lrz_dir = 0;
+   cst->rp_lrz_enabled = !no_lrz && use_binning && zs.valid && clear_d &&
+                         zs_lvl == 0 && zs_layer == 0 &&
+                         (zs.format == PIPE_FORMAT_Z16_UNORM ||
+                          zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
+   cst->rp_lrz_valid = cst->rp_lrz_enabled;
+   if (cst->rp_lrz_enabled) {
+      cst->rp_lrz_size = tu_a5xx_hw_lrz_calc(fb->width, fb->height,
+                                             &cst->rp_lrz_pitch,
+                                             &cst->rp_lrz_height);
+   } else {
+      cst->rp_lrz_size = 0;
+      cst->rp_lrz_pitch = 0;
+      cst->rp_lrz_height = 0;
+   }
    cst->draw_cache.valid = false;
    cst->bin_cache.valid = false;
    return true;
@@ -1714,6 +1827,7 @@ tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd)
        */
       for (uint32_t i = 0; i < cst->rp_vis_count; i++)
          *cst->rp_vis_dwords[i] &= ~1u;
+      a5xx_rp_disable_lrz(cst);
 
       a5xx_emit_bypass_fb_setup(cmd, cmd->state.framebuffer, cmd->state.subpass, false);
       tu_cs_reserve(&cmd->cs, 4 + 4 * node->draw_cs.entry_count);
@@ -1721,6 +1835,10 @@ tu_a5xx_rp_flush_fallback(struct tu_cmd_buffer *cmd)
       tu_cs_emit_call(&cmd->cs, &node->draw_cs);
    }
    cst->rp_vis_count = 0;
+   cst->rp_lrz_count = 0;
+   cst->rp_bin_lrz_count = 0;
+   cst->rp_lrz_enabled = false;
+   cst->rp_lrz_valid = false;
    cst->rp_has_draws = false;
    cst->rp_draw_count = 0;
    cst->rp_total_verts = 0;
@@ -1789,12 +1907,37 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
          *cst->rp_vis_dwords[i] &= ~1u;
    }
 
+   uint64_t lrz_iova = 0;
+   bool use_lrz = use_binning && cst->rp_lrz_enabled && cst->rp_lrz_valid &&
+                  cst->rp_has_draws && cst->rp_lrz_size > 0;
+   if (use_lrz)
+      use_lrz = a5xx_ensure_lrz_bo(cmd->device, cst->rp_lrz_size, &lrz_iova);
+   if (!use_lrz) {
+      a5xx_rp_disable_lrz(cst);
+      cst->rp_zs.lrz_iova = 0;
+      cst->rp_zs.lrz_pitch = 0;
+      cst->rp_zs.lrz_height = 0;
+   } else {
+      cst->rp_zs.lrz_iova = lrz_iova;
+      cst->rp_zs.lrz_pitch = cst->rp_lrz_pitch;
+      cst->rp_zs.lrz_height = cst->rp_lrz_height;
+   }
+
    const uint64_t ts = a5xx_pipe_ts_iova(cmd->device);
    struct tu_cs *cs = &cmd->cs;
 
    /* Flush any prior writes (e.g. BLIT2D uploads or previous RP) before tile pass. */
    tu_cs_reserve(cs, A5XX_MAX_FLUSH_DWORDS);
    cs->cur += tu_a5xx_hw_emit_flush_all(cs->cur, ts);
+
+   /* 0. Optional LRZ clear (before tile_init restores RB_CCU_CNTL & ZS base). */
+   if (use_lrz) {
+      tu_cs_reserve(cs, A5XX_MAX_LRZ_CLEAR_DWORDS);
+      cs->cur += tu_a5xx_hw_emit_lrz_clear(cs->cur, lrz_iova,
+                                           cst->rp_lrz_pitch,
+                                           cst->rp_lrz_height,
+                                           cst->rp_clear_depth_val, ts);
+   }
 
    /* 1. Tile init */
    tu_cs_reserve(cs, A5XX_MAX_TILE_INIT_DWORDS);
@@ -1888,6 +2031,10 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
    if (tiles != stack_tiles)
       free(tiles);
    cst->rp_vis_count = 0;
+   cst->rp_lrz_count = 0;
+   cst->rp_bin_lrz_count = 0;
+   cst->rp_lrz_enabled = false;
+   cst->rp_lrz_valid = false;
    cst->rp_has_draws = false;
    cst->rp_draw_count = 0;
    cst->rp_total_verts = 0;
@@ -2082,12 +2229,42 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    }
    const bool zsa_is_int = rt_fmts[0] != PIPE_FORMAT_NONE &&
                            util_format_is_pure_integer(rt_fmts[0]);
-   if (!dc->valid || dc->zsa_is_int != zsa_is_int ||
-       memcmp(&dc->zsa, &zsa, sizeof(zsa)) != 0) {
+   const bool zsa_emitted = !dc->valid || dc->zsa_is_int != zsa_is_int ||
+                            memcmp(&dc->zsa, &zsa, sizeof(zsa)) != 0;
+   if (zsa_emitted) {
       tu_cs_reserve(cs, A5XX_MAX_ZSA_DWORDS);
       cs->cur += tu_a5xx_hw_emit_zsa(cs->cur, &zsa, zsa_is_int);
       dc->zsa = zsa;
       dc->zsa_is_int = zsa_is_int;
+   }
+
+   uint32_t draw_lrz_cntl = 0, bin_lrz_cntl = 0;
+   if (gmem_mode && cst->rp_lrz_enabled && cst->rp_lrz_valid) {
+      const bool prev_valid = cst->rp_lrz_valid;
+      tu_a5xx_hw_calc_lrz_cntl(&zsa, &p->blend, &p->hw_prog.fs,
+                               &cst->rp_lrz_dir, &cst->rp_lrz_valid,
+                               &draw_lrz_cntl, &bin_lrz_cntl);
+      if (prev_valid && !cst->rp_lrz_valid)
+         a5xx_rp_disable_lrz(cst);
+   }
+   if ((zsa_emitted && draw_lrz_cntl != 0) ||
+       (!zsa_emitted && (!dc->valid || dc->lrz_cntl != draw_lrz_cntl))) {
+      uint32_t *lrz_dw = NULL;
+      tu_cs_reserve(cs, 4);
+      cs->cur += tu_a5xx_hw_emit_lrz_cntl(cs->cur, draw_lrz_cntl, &lrz_dw);
+      if (draw_lrz_cntl != 0)
+         a5xx_rp_record_lrz_dword(&cst->rp_lrz_dwords, &cst->rp_lrz_count,
+                                  &cst->rp_lrz_cap, lrz_dw);
+   }
+   dc->lrz_cntl = draw_lrz_cntl;
+   if (bcs && (!bc->valid || bc->lrz_cntl != bin_lrz_cntl)) {
+      uint32_t *bin_lrz_dw = NULL;
+      tu_cs_reserve(bcs, 4);
+      bcs->cur += tu_a5xx_hw_emit_lrz_cntl(bcs->cur, bin_lrz_cntl, &bin_lrz_dw);
+      if (bin_lrz_cntl != 0)
+         a5xx_rp_record_lrz_dword(&cst->rp_bin_lrz_dwords, &cst->rp_bin_lrz_count,
+                                  &cst->rp_bin_lrz_cap, bin_lrz_dw);
+      bc->lrz_cntl = bin_lrz_cntl;
    }
 
    const VkViewport vp = ((p->dynamic_mask & A5XX_DYN_VIEWPORT) && cst->has_viewport)

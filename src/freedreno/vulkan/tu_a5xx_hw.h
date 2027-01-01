@@ -53,6 +53,9 @@ struct tu_a5xx_hw_zs {
    uint32_t stride;
    uint32_t layer_stride;
    uint64_t iova;
+   uint64_t lrz_iova;
+   uint32_t lrz_pitch;
+   uint32_t lrz_height;
 };
 
 struct tu_a5xx_hw_var {
@@ -430,6 +433,7 @@ uint32_t tu_a5xx_hw_emit_draw(uint32_t *out,
 #define A5XX_MAX_GMEM_CLEAR_DWORDS      64
 #define A5XX_MAX_GMEM2MEM_DWORDS       192
 #define A5XX_MAX_TILE_FINI_DWORDS       64
+#define A5XX_MAX_LRZ_CLEAR_DWORDS      128
 
 struct tu_a5xx_hw_vsc_pipe {
    uint16_t x, y, w, h;
@@ -561,6 +565,30 @@ uint32_t tu_a5xx_hw_emit_gmem2mem(uint32_t *out,
                                   uint64_t ts_iova);
 
 uint32_t tu_a5xx_hw_emit_tile_fini(uint32_t *out, uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_lrz_calc(uint32_t width,
+                             uint32_t height,
+                             uint32_t *pitch_out,
+                             uint32_t *height_out);
+
+uint32_t tu_a5xx_hw_emit_lrz_clear(uint32_t *out,
+                                   uint64_t lrz_iova,
+                                   uint32_t lrz_pitch,
+                                   uint32_t lrz_height,
+                                   double depth,
+                                   uint64_t ts_iova);
+
+uint32_t tu_a5xx_hw_emit_lrz_cntl(uint32_t *out,
+                                  uint32_t lrz_cntl,
+                                  uint32_t **cntl_dword_out);
+
+void tu_a5xx_hw_calc_lrz_cntl(const struct tu_a5xx_hw_zsa *zsa,
+                              const struct tu_a5xx_hw_blend *blend,
+                              const struct tu_a5xx_hw_stage_fs *fs,
+                              int *dir_inout,
+                              bool *valid_inout,
+                              uint32_t *draw_cntl_out,
+                              uint32_t *bin_cntl_out);
 
 uint32_t tu_a5xx_hw_emit_draw_indirect(uint32_t *out,
                                       uint32_t vk_topology,

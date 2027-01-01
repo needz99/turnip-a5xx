@@ -1512,10 +1512,18 @@ emit_zs_impl(struct a5xx_buf *b,
       emit_pkt4(b, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
       emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
 
-      emit_pkt4(b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
-      emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
-      emit_pkt4(b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
-      emit(b, 0x0); emit(b, 0x0);
+      if (gmem && zs->lrz_iova && zs->lrz_pitch) {
+         emit_pkt4(b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
+         emit_qw(b, zs->lrz_iova + 0x1000);
+         emit(b, A5XX_GRAS_LRZ_BUFFER_PITCH(zs->lrz_pitch));
+         emit_pkt4(b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
+         emit_qw(b, zs->lrz_iova);
+      } else {
+         emit_pkt4(b, REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
+         emit(b, 0x0); emit(b, 0x0); emit(b, 0x0);
+         emit_pkt4(b, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
+         emit(b, 0x0); emit(b, 0x0);
+      }
    } else {
       emit_pkt4(b, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
       emit(b, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
@@ -3728,4 +3736,212 @@ tu_a5xx_hw_emit_tile_fini(uint32_t *out, uint64_t ts_iova)
    emit_reg(&b, REG_A5XX_RB_CCU_CNTL, 0x10000000);
    emit_reg(&b, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_BYPASS);
    return (uint32_t)(b.cur - b.start);
+}
+
+/* ---- Milestone 20: LRZ (Z16/Z24) in GMEM ---- */
+
+uint32_t
+tu_a5xx_hw_lrz_calc(uint32_t width,
+                    uint32_t height,
+                    uint32_t *pitch_out,
+                    uint32_t *height_out)
+{
+   /* Matches fdl5_lrz_layout_init() for single-sample targets. */
+   const uint32_t lrz_pitch = align(DIV_ROUND_UP(width, 8), 64);
+   const uint32_t lrz_height = DIV_ROUND_UP(height, 8);
+   if (pitch_out)
+      *pitch_out = lrz_pitch;
+   if (height_out)
+      *height_out = lrz_height;
+   return lrz_pitch * lrz_height * 2u + 0x1000u;
+}
+
+uint32_t
+tu_a5xx_hw_emit_lrz_clear(uint32_t *out,
+                          uint64_t lrz_iova,
+                          uint32_t lrz_pitch,
+                          uint32_t lrz_height,
+                          double depth,
+                          uint64_t ts_iova)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   const uint32_t clear_z16 = util_pack_z(PIPE_FORMAT_Z16_UNORM, depth);
+   const uint32_t data_bytes = lrz_pitch * lrz_height * 2u;
+
+   emit_wfi(&b);
+   emit_reg(&b, REG_A5XX_RB_CCU_CNTL, 0x10000000);
+   emit_reg(&b, REG_A5XX_HLSQ_UPDATE_CNTL, 0x20fffff);
+   emit_reg(&b, REG_A5XX_GRAS_SU_CNTL,
+            A5XX_GRAS_SU_CNTL_LINEHALFWIDTH(0.0f) |
+            A5XX_GRAS_SU_CNTL_LINE_MODE(BRESENHAM));
+   emit_reg(&b, REG_A5XX_GRAS_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_GRAS_CL_CNTL, 0x00000181);
+   emit_reg(&b, REG_A5XX_GRAS_LRZ_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_RB_RENDER_CNTL, 0x0);
+   emit_reg(&b, REG_A5XX_RB_DEST_MSAA_CNTL,
+            A5XX_RB_DEST_MSAA_CNTL_SAMPLES(MSAA_ONE));
+   emit_reg(&b, REG_A5XX_RB_BLIT_CNTL, A5XX_RB_BLIT_CNTL_BUF(BLIT_MRT0));
+   emit_reg(&b, REG_A5XX_RB_CLEAR_CNTL,
+            A5XX_RB_CLEAR_CNTL_FAST_CLEAR | A5XX_RB_CLEAR_CNTL_MASK(0xf));
+   emit_reg(&b, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_BYPASS);
+
+   /* Zero the 4 KiB GRAS_LRZ_FAST_CLEAR_BUFFER at offset 0 (64x32 R16_UNORM). */
+   emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
+   emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(RB5_R16_UNORM) |
+            A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(TILE5_LINEAR) |
+            A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX));
+   emit(&b, A5XX_RB_MRT_PITCH(64u * 2u));
+   emit(&b, A5XX_RB_MRT_ARRAY_PITCH(0x1000u));
+   emit_qw(&b, lrz_iova);
+   emit_reg(&b, REG_A5XX_RB_CLEAR_COLOR_DW0, 0x0);
+   emit_pkt4(&b, REG_A5XX_VSC_RESOLVE_CNTL, 2);
+   emit(&b, A5XX_VSC_RESOLVE_CNTL_X(64u) | A5XX_VSC_RESOLVE_CNTL_Y(32u));
+   emit(&b, 0x0);
+   emit_pkt4(&b, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
+   emit(&b, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
+   emit(&b, A5XX_RB_RESOLVE_CNTL_2_X(63u) | A5XX_RB_RESOLVE_CNTL_2_Y(31u));
+   emit_event(&b, CCU_RESOLVE, ts_iova, true);
+   emit_wfi(&b);
+
+   /* Clear LRZ buffer at offset 0x1000 to packed Z16 depth clear value. */
+   emit_pkt4(&b, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
+   emit(&b, A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(RB5_R16_UNORM) |
+            A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(TILE5_LINEAR) |
+            A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX));
+   emit(&b, A5XX_RB_MRT_PITCH(lrz_pitch * 2u));
+   emit(&b, A5XX_RB_MRT_ARRAY_PITCH(data_bytes));
+   emit_qw(&b, lrz_iova + 0x1000u);
+   emit_reg(&b, REG_A5XX_RB_CLEAR_COLOR_DW0, clear_z16);
+   emit_pkt4(&b, REG_A5XX_VSC_RESOLVE_CNTL, 2);
+   emit(&b, A5XX_VSC_RESOLVE_CNTL_X(lrz_pitch) | A5XX_VSC_RESOLVE_CNTL_Y(lrz_height));
+   emit(&b, 0x0);
+   emit_pkt4(&b, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
+   emit(&b, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
+   emit(&b, A5XX_RB_RESOLVE_CNTL_2_X(lrz_pitch - 1u) | A5XX_RB_RESOLVE_CNTL_2_Y(lrz_height - 1u));
+   emit_event(&b, CCU_RESOLVE, ts_iova, true);
+   emit_wfi(&b);
+
+   return (uint32_t)(b.cur - b.start);
+}
+
+uint32_t
+tu_a5xx_hw_emit_lrz_cntl(uint32_t *out,
+                         uint32_t lrz_cntl,
+                         uint32_t **cntl_dword_out)
+{
+   struct a5xx_buf b = { .start = out, .cur = out };
+   emit_pkt4(&b, REG_A5XX_GRAS_LRZ_CNTL, 1);
+   if (cntl_dword_out)
+      *cntl_dword_out = b.cur;
+   emit(&b, lrz_cntl);
+   return (uint32_t)(b.cur - b.start);
+}
+
+static void
+a5xx_update_lrz_stencil(uint32_t *gras_lrz_cntl,
+                        bool *lrz_write,
+                        const struct tu_a5xx_hw_stencil_op *s)
+{
+   const bool writes = (s->write_mask != 0) &&
+      (s->fail_op != 0 || s->pass_op != 0 || s->zfail_op != 0); /* 0 = KEEP */
+   switch (s->func) {
+   case 7: /* VK_COMPARE_OP_ALWAYS */
+      if (writes) {
+         *gras_lrz_cntl = 0;
+         *lrz_write = false;
+      }
+      break;
+   case 0: /* VK_COMPARE_OP_NEVER */
+      *lrz_write = false;
+      break;
+   default:
+      *lrz_write = false;
+      if (writes)
+         *gras_lrz_cntl = 0;
+      break;
+   }
+}
+
+void
+tu_a5xx_hw_calc_lrz_cntl(const struct tu_a5xx_hw_zsa *zsa,
+                         const struct tu_a5xx_hw_blend *blend,
+                         const struct tu_a5xx_hw_stage_fs *fs,
+                         int *dir_inout,
+                         bool *valid_inout,
+                         uint32_t *draw_cntl_out,
+                         uint32_t *bin_cntl_out)
+{
+   *draw_cntl_out = 0;
+   *bin_cntl_out = 0;
+   if (!*valid_inout)
+      return;
+
+   uint32_t cntl = 0;
+   bool lrz_write = false;
+   bool invalidate = false;
+   int zsa_dir = 0;
+
+   if (zsa->depth_test) {
+      lrz_write = zsa->depth_write;
+      switch (zsa->depth_func) {
+      case 1: /* VK_COMPARE_OP_LESS */
+      case 3: /* VK_COMPARE_OP_LESS_OR_EQUAL */
+         cntl = A5XX_GRAS_LRZ_CNTL_ENABLE;
+         zsa_dir = 1;
+         break;
+      case 4: /* VK_COMPARE_OP_GREATER */
+      case 6: /* VK_COMPARE_OP_GREATER_OR_EQUAL */
+         cntl = A5XX_GRAS_LRZ_CNTL_ENABLE | A5XX_GRAS_LRZ_CNTL_GREATER;
+         zsa_dir = 2;
+         break;
+      case 0: /* VK_COMPARE_OP_NEVER */
+         cntl = A5XX_GRAS_LRZ_CNTL_ENABLE;
+         lrz_write = false;
+         zsa_dir = 1;
+         break;
+      case 7: /* VK_COMPARE_OP_ALWAYS */
+      case 5: /* VK_COMPARE_OP_NOT_EQUAL */
+         cntl = 0;
+         lrz_write = false;
+         if (zsa->depth_write)
+            invalidate = true;
+         break;
+      case 2: /* VK_COMPARE_OP_EQUAL */
+      default:
+         cntl = 0;
+         lrz_write = false;
+         break;
+      }
+   }
+
+   if (zsa->stencil_test) {
+      a5xx_update_lrz_stencil(&cntl, &lrz_write, &zsa->front);
+      a5xx_update_lrz_stencil(&cntl, &lrz_write, &zsa->back);
+   }
+
+   bool blend_lrz_write = !blend->alpha_to_coverage && !blend->logic_op_enable;
+   for (uint32_t i = 0; i < blend->rt_count && i < 8; i++) {
+      if (blend->rt[i].blend_enable)
+         blend_lrz_write = false;
+   }
+
+   const bool no_lrz = fs->writes_pos || fs->no_earlyz;
+   const bool no_lrz_write = no_lrz || fs->has_kill;
+
+   if (no_lrz && zsa->depth_test && zsa->depth_write)
+      *valid_inout = false;
+   if (zsa->depth_test && *dir_inout != 0 && zsa_dir != 0 && *dir_inout != zsa_dir)
+      *valid_inout = false;
+   if (invalidate)
+      *valid_inout = false;
+
+   if (!*valid_inout || no_lrz || cntl == 0)
+      return;
+
+   *draw_cntl_out = cntl;
+   *bin_cntl_out = cntl | ((lrz_write && !no_lrz_write && blend_lrz_write)
+                           ? A5XX_GRAS_LRZ_CNTL_LRZ_WRITE : 0);
+
+   if (zsa->depth_test && zsa->depth_write && zsa_dir != 0)
+      *dir_inout = zsa_dir;
 }
