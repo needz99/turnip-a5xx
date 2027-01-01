@@ -179,6 +179,15 @@ enum {
    A5XX_DYN_STENCIL_COMPARE_MASK = 1u << 5,
    A5XX_DYN_STENCIL_WRITE_MASK   = 1u << 6,
    A5XX_DYN_STENCIL_REFERENCE    = 1u << 7,
+   A5XX_DYN_CULL_MODE            = 1u << 8,
+   A5XX_DYN_FRONT_FACE           = 1u << 9,
+   A5XX_DYN_PRIMITIVE_TOPOLOGY   = 1u << 10,
+   A5XX_DYN_DEPTH_TEST_ENABLE    = 1u << 11,
+   A5XX_DYN_DEPTH_WRITE_ENABLE   = 1u << 12,
+   A5XX_DYN_DEPTH_COMPARE_OP     = 1u << 13,
+   A5XX_DYN_STENCIL_TEST_ENABLE  = 1u << 14,
+   A5XX_DYN_STENCIL_OP           = 1u << 15,
+   A5XX_DYN_VERTEX_STRIDE        = 1u << 16,
 };
 
 struct tu_a5xx_pipeline {
@@ -279,10 +288,14 @@ struct tu_a5xx_cmd_state {
 
    struct tu_buffer *vb[A5XX_MAX_VTX_ATTRS];
    VkDeviceSize vb_offset[A5XX_MAX_VTX_ATTRS];
+   VkDeviceSize vb_size[A5XX_MAX_VTX_ATTRS];
+   bool has_vb_size[A5XX_MAX_VTX_ATTRS];
+   uint32_t vb_stride[A5XX_MAX_VTX_ATTRS];
+   bool has_vb_stride[A5XX_MAX_VTX_ATTRS];
 
    struct tu_buffer *ib;
    VkDeviceSize ib_offset;
-   uint32_t ib_size; /* 2 or 4 */
+   uint32_t ib_size; /* 1, 2 or 4 */
 
    uint8_t push_constants[256];
    uint64_t push_const_gen;
@@ -296,8 +309,24 @@ struct tu_a5xx_cmd_state {
    uint32_t stencil_cmp_mask[2];
    uint32_t stencil_wr_mask[2];
    uint32_t stencil_ref[2];
+   VkCullModeFlags cull_mode;
+   VkFrontFace front_face;
+   uint32_t topology;
+   bool depth_test_enable;
+   bool depth_write_enable;
+   VkCompareOp depth_compare_op;
+   bool stencil_test_enable;
+   struct {
+      uint32_t fail_op;
+      uint32_t pass_op;
+      uint32_t zfail_op;
+      uint32_t func;
+   } stencil_op[2];
    bool has_viewport, has_scissor, has_line_width, has_depth_bias;
    bool has_blend_color, has_stencil_cmp, has_stencil_wr, has_stencil_ref;
+   bool has_cull_mode, has_front_face, has_topology;
+   bool has_depth_test, has_depth_write, has_depth_cmp;
+   bool has_stencil_test, has_stencil_op[2];
 
    /* Milestone 10: active GMEM render pass tracking. */
    struct list_head rp_cs_list;
@@ -1921,7 +1950,13 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
       }
       if (p->blend.logic_op_enable)
          cst->rp_has_blend = true;
-      if (p->zsa.depth_test || p->zsa.depth_write || p->zsa.stencil_test)
+      const bool eff_dt = ((p->dynamic_mask & A5XX_DYN_DEPTH_TEST_ENABLE) && cst->has_depth_test)
+         ? cst->depth_test_enable : p->zsa.depth_test;
+      const bool eff_dw = ((p->dynamic_mask & A5XX_DYN_DEPTH_WRITE_ENABLE) && cst->has_depth_write)
+         ? cst->depth_write_enable : p->zsa.depth_write;
+      const bool eff_st = ((p->dynamic_mask & A5XX_DYN_STENCIL_TEST_ENABLE) && cst->has_stencil_test)
+         ? cst->stencil_test_enable : p->zsa.stencil_test;
+      if (eff_dt || eff_dw || eff_st)
          cst->rp_has_depth_rw = true;
       if (!dc->valid) {
          tu_cs_reserve(cs, 8);
@@ -1964,6 +1999,12 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
 
    /* 4. Dynamic + static state */
    struct tu_a5xx_hw_rast rast = p->rast;
+   if ((p->dynamic_mask & A5XX_DYN_CULL_MODE) && cst->has_cull_mode) {
+      rast.cull_front = (cst->cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
+      rast.cull_back = (cst->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
+   }
+   if ((p->dynamic_mask & A5XX_DYN_FRONT_FACE) && cst->has_front_face)
+      rast.front_ccw = (cst->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE);
    if ((p->dynamic_mask & A5XX_DYN_LINE_WIDTH) && cst->has_line_width)
       rast.line_width = cst->line_width;
    if ((p->dynamic_mask & A5XX_DYN_DEPTH_BIAS) && cst->has_depth_bias) {
@@ -2005,6 +2046,28 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    }
 
    struct tu_a5xx_hw_zsa zsa = p->zsa;
+   if ((p->dynamic_mask & A5XX_DYN_DEPTH_TEST_ENABLE) && cst->has_depth_test)
+      zsa.depth_test = cst->depth_test_enable;
+   if ((p->dynamic_mask & A5XX_DYN_DEPTH_WRITE_ENABLE) && cst->has_depth_write)
+      zsa.depth_write = cst->depth_write_enable;
+   if ((p->dynamic_mask & A5XX_DYN_DEPTH_COMPARE_OP) && cst->has_depth_cmp)
+      zsa.depth_func = cst->depth_compare_op;
+   if ((p->dynamic_mask & A5XX_DYN_STENCIL_TEST_ENABLE) && cst->has_stencil_test)
+      zsa.stencil_test = cst->stencil_test_enable;
+   if (p->dynamic_mask & A5XX_DYN_STENCIL_OP) {
+      if (cst->has_stencil_op[0]) {
+         zsa.front.fail_op = cst->stencil_op[0].fail_op;
+         zsa.front.pass_op = cst->stencil_op[0].pass_op;
+         zsa.front.zfail_op = cst->stencil_op[0].zfail_op;
+         zsa.front.func = cst->stencil_op[0].func;
+      }
+      if (cst->has_stencil_op[1]) {
+         zsa.back.fail_op = cst->stencil_op[1].fail_op;
+         zsa.back.pass_op = cst->stencil_op[1].pass_op;
+         zsa.back.zfail_op = cst->stencil_op[1].zfail_op;
+         zsa.back.func = cst->stencil_op[1].func;
+      }
+   }
    if ((p->dynamic_mask & A5XX_DYN_STENCIL_COMPARE_MASK) && cst->has_stencil_cmp) {
       zsa.front.compare_mask = cst->stencil_cmp_mask[0];
       zsa.back.compare_mask = cst->stencil_cmp_mask[1];
@@ -2087,9 +2150,18 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
          continue;
       struct tu_buffer *vb = cst->vb[attr->binding];
       uint64_t off = cst->vb_offset[attr->binding] + attr->offset;
+      uint64_t rem = vb->vk.size > off ? (vb->vk.size - off) : 0;
+      if (cst->has_vb_size[attr->binding]) {
+         uint64_t bound = cst->vb_size[attr->binding] > attr->offset
+            ? (cst->vb_size[attr->binding] - attr->offset) : 0;
+         rem = MIN2(rem, bound);
+      }
+      const uint32_t vb_stride =
+         ((p->dynamic_mask & A5XX_DYN_VERTEX_STRIDE) && cst->has_vb_stride[attr->binding])
+            ? cst->vb_stride[attr->binding] : bind->stride;
       hw_attrs[hw_attr_count].iova = vb->vk.device_address + off;
-      hw_attrs[hw_attr_count].size = vb->vk.size > off ? (uint32_t)(vb->vk.size - off) : 0;
-      hw_attrs[hw_attr_count].stride = bind->stride;
+      hw_attrs[hw_attr_count].size = (uint32_t)MIN2(rem, (uint64_t)UINT32_MAX);
+      hw_attrs[hw_attr_count].stride = vb_stride;
       hw_attrs[hw_attr_count].format = attr->format;
       hw_attrs[hw_attr_count].divisor = bind->divisor;
       hw_attrs[hw_attr_count].compmask = vs->inputs[i].compmask;
@@ -2267,6 +2339,8 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    }
 
    /* 8. Draw packet */
+   const uint32_t topo = ((p->dynamic_mask & A5XX_DYN_PRIMITIVE_TOPOLOGY) && cst->has_topology)
+      ? cst->topology : p->topology;
    uint64_t idx_iova = 0;
    uint32_t max_indices = 0;
    if (indexed && cst->ib) {
@@ -2280,13 +2354,13 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
       for (uint32_t i = 0; i < draw_count; i++) {
          tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS + 8);
          cs->cur += tu_a5xx_hw_emit_draw_indirect(
-            cs->cur, p->topology, indexed, cst->ib_size, idx_iova, max_indices,
+            cs->cur, topo, indexed, cst->ib_size, idx_iova, max_indices,
             indirect_iova + (uint64_t)i * stride);
       }
    } else if (gmem_mode) {
       uint32_t *vis_dw = NULL;
       tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS);
-      cs->cur += tu_a5xx_hw_emit_draw_ex(cs->cur, p->topology, indexed, cst->ib_size,
+      cs->cur += tu_a5xx_hw_emit_draw_ex(cs->cur, topo, indexed, cst->ib_size,
                                          idx_iova, max_indices, count, instance_count,
                                          indexed ? vertex_offset : (int32_t)first_vertex_or_index,
                                          first_instance, 0xffffffff,
@@ -2295,7 +2369,7 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
          a5xx_rp_record_vis_dword(cst, vis_dw);
       if (bcs) {
          tu_cs_reserve(bcs, A5XX_MAX_DRAW_DWORDS);
-         bcs->cur += tu_a5xx_hw_emit_draw_ex(bcs->cur, p->topology, indexed, cst->ib_size,
+         bcs->cur += tu_a5xx_hw_emit_draw_ex(bcs->cur, topo, indexed, cst->ib_size,
                                              idx_iova, max_indices, count, instance_count,
                                              indexed ? vertex_offset : (int32_t)first_vertex_or_index,
                                              first_instance, 0xffffffff,
@@ -2303,7 +2377,7 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
       }
    } else {
       tu_cs_reserve(cs, A5XX_MAX_DRAW_DWORDS);
-      cs->cur += tu_a5xx_hw_emit_draw(cs->cur, p->topology, indexed, cst->ib_size,
+      cs->cur += tu_a5xx_hw_emit_draw(cs->cur, topo, indexed, cst->ib_size,
                                       idx_iova, max_indices, count, instance_count,
                                       indexed ? vertex_offset : (int32_t)first_vertex_or_index,
                                       first_instance, 0xffffffff);
@@ -3009,14 +3083,31 @@ a5xx_create_graphics_pipeline(struct tu_device *dev,
    if (ci->pDynamicState) {
       for (uint32_t i = 0; i < ci->pDynamicState->dynamicStateCount; i++) {
          switch (ci->pDynamicState->pDynamicStates[i]) {
-         case VK_DYNAMIC_STATE_VIEWPORT:             p->dynamic_mask |= A5XX_DYN_VIEWPORT; break;
-         case VK_DYNAMIC_STATE_SCISSOR:              p->dynamic_mask |= A5XX_DYN_SCISSOR; break;
+         case VK_DYNAMIC_STATE_VIEWPORT:
+         case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
+            p->dynamic_mask |= A5XX_DYN_VIEWPORT;
+            break;
+         case VK_DYNAMIC_STATE_SCISSOR:
+         case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
+            p->dynamic_mask |= A5XX_DYN_SCISSOR;
+            break;
          case VK_DYNAMIC_STATE_LINE_WIDTH:           p->dynamic_mask |= A5XX_DYN_LINE_WIDTH; break;
          case VK_DYNAMIC_STATE_DEPTH_BIAS:           p->dynamic_mask |= A5XX_DYN_DEPTH_BIAS; break;
          case VK_DYNAMIC_STATE_BLEND_CONSTANTS:      p->dynamic_mask |= A5XX_DYN_BLEND_CONSTANTS; break;
          case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: p->dynamic_mask |= A5XX_DYN_STENCIL_COMPARE_MASK; break;
          case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:   p->dynamic_mask |= A5XX_DYN_STENCIL_WRITE_MASK; break;
          case VK_DYNAMIC_STATE_STENCIL_REFERENCE:    p->dynamic_mask |= A5XX_DYN_STENCIL_REFERENCE; break;
+         case VK_DYNAMIC_STATE_CULL_MODE:            p->dynamic_mask |= A5XX_DYN_CULL_MODE; break;
+         case VK_DYNAMIC_STATE_FRONT_FACE:           p->dynamic_mask |= A5XX_DYN_FRONT_FACE; break;
+         case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:   p->dynamic_mask |= A5XX_DYN_PRIMITIVE_TOPOLOGY; break;
+         case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
+            p->dynamic_mask |= A5XX_DYN_VERTEX_STRIDE;
+            break;
+         case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:    p->dynamic_mask |= A5XX_DYN_DEPTH_TEST_ENABLE; break;
+         case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:   p->dynamic_mask |= A5XX_DYN_DEPTH_WRITE_ENABLE; break;
+         case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:     p->dynamic_mask |= A5XX_DYN_DEPTH_COMPARE_OP; break;
+         case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:  p->dynamic_mask |= A5XX_DYN_STENCIL_TEST_ENABLE; break;
+         case VK_DYNAMIC_STATE_STENCIL_OP:           p->dynamic_mask |= A5XX_DYN_STENCIL_OP; break;
          default: break;
          }
       }
@@ -3157,11 +3248,13 @@ tu_a5xx_CmdBindDescriptorSets(VkCommandBuffer _cmd,
 }
 
 static VKAPI_ATTR void VKAPI_CALL
-tu_a5xx_CmdBindVertexBuffers(VkCommandBuffer _cmd,
-                             uint32_t firstBinding,
-                             uint32_t bindingCount,
-                             const VkBuffer *pBuffers,
-                             const VkDeviceSize *pOffsets)
+tu_a5xx_CmdBindVertexBuffers2(VkCommandBuffer _cmd,
+                              uint32_t firstBinding,
+                              uint32_t bindingCount,
+                              const VkBuffer *pBuffers,
+                              const VkDeviceSize *pOffsets,
+                              const VkDeviceSize *pSizes,
+                              const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
    struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
@@ -3172,7 +3265,28 @@ tu_a5xx_CmdBindVertexBuffers(VkCommandBuffer _cmd,
       VK_FROM_HANDLE(tu_buffer, buf, pBuffers[i]);
       st->vb[b] = buf;
       st->vb_offset[b] = pOffsets[i];
+      if (pSizes && pSizes[i] != VK_WHOLE_SIZE) {
+         st->vb_size[b] = pSizes[i];
+         st->has_vb_size[b] = true;
+      } else {
+         st->has_vb_size[b] = false;
+      }
+      if (pStrides) {
+         st->vb_stride[b] = (uint32_t)pStrides[i];
+         st->has_vb_stride[b] = true;
+      }
    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdBindVertexBuffers(VkCommandBuffer _cmd,
+                             uint32_t firstBinding,
+                             uint32_t bindingCount,
+                             const VkBuffer *pBuffers,
+                             const VkDeviceSize *pOffsets)
+{
+   tu_a5xx_CmdBindVertexBuffers2(_cmd, firstBinding, bindingCount,
+                                 pBuffers, pOffsets, NULL, NULL);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3291,6 +3405,112 @@ tu_a5xx_CmdSetStencilReference(VkCommandBuffer _cmd, VkStencilFaceFlags face, ui
    if (face & VK_STENCIL_FACE_FRONT_BIT) st->stencil_ref[0] = ref;
    if (face & VK_STENCIL_FACE_BACK_BIT)  st->stencil_ref[1] = ref;
    st->has_stencil_ref = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetCullMode(VkCommandBuffer _cmd, VkCullModeFlags cullMode)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->cull_mode = cullMode;
+   st->has_cull_mode = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetFrontFace(VkCommandBuffer _cmd, VkFrontFace frontFace)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->front_face = frontFace;
+   st->has_front_face = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetPrimitiveTopology(VkCommandBuffer _cmd, VkPrimitiveTopology primitiveTopology)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->topology = primitiveTopology;
+   st->has_topology = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetViewportWithCount(VkCommandBuffer _cmd, uint32_t viewportCount, const VkViewport *pViewports)
+{
+   tu_a5xx_CmdSetViewport(_cmd, 0, viewportCount, pViewports);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetScissorWithCount(VkCommandBuffer _cmd, uint32_t scissorCount, const VkRect2D *pScissors)
+{
+   tu_a5xx_CmdSetScissor(_cmd, 0, scissorCount, pScissors);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetDepthTestEnable(VkCommandBuffer _cmd, VkBool32 depthTestEnable)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->depth_test_enable = depthTestEnable != 0;
+   st->has_depth_test = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetDepthWriteEnable(VkCommandBuffer _cmd, VkBool32 depthWriteEnable)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->depth_write_enable = depthWriteEnable != 0;
+   st->has_depth_write = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetDepthCompareOp(VkCommandBuffer _cmd, VkCompareOp depthCompareOp)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->depth_compare_op = depthCompareOp;
+   st->has_depth_cmp = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetDepthBoundsTestEnable(VkCommandBuffer _cmd, VkBool32 depthBoundsTestEnable)
+{
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetStencilTestEnable(VkCommandBuffer _cmd, VkBool32 stencilTestEnable)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   st->stencil_test_enable = stencilTestEnable != 0;
+   st->has_stencil_test = true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+tu_a5xx_CmdSetStencilOp(VkCommandBuffer _cmd,
+                        VkStencilFaceFlags faceMask,
+                        VkStencilOp failOp,
+                        VkStencilOp passOp,
+                        VkStencilOp depthFailOp,
+                        VkCompareOp compareOp)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
+   struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
+   if (faceMask & VK_STENCIL_FACE_FRONT_BIT) {
+      st->stencil_op[0].fail_op = failOp;
+      st->stencil_op[0].pass_op = passOp;
+      st->stencil_op[0].zfail_op = depthFailOp;
+      st->stencil_op[0].func = compareOp;
+      st->has_stencil_op[0] = true;
+   }
+   if (faceMask & VK_STENCIL_FACE_BACK_BIT) {
+      st->stencil_op[1].fail_op = failOp;
+      st->stencil_op[1].pass_op = passOp;
+      st->stencil_op[1].zfail_op = depthFailOp;
+      st->stencil_op[1].func = compareOp;
+      st->has_stencil_op[1] = true;
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4326,14 +4546,38 @@ tu_a5xx_install_pipeline_entrypoints(struct vk_device_dispatch_table *dt)
    dt->CmdBindPipeline = tu_a5xx_CmdBindPipeline;
    dt->CmdBindDescriptorSets = tu_a5xx_CmdBindDescriptorSets;
    dt->CmdBindVertexBuffers = tu_a5xx_CmdBindVertexBuffers;
+   dt->CmdBindVertexBuffers2 = tu_a5xx_CmdBindVertexBuffers2;
+   dt->CmdBindVertexBuffers2EXT = tu_a5xx_CmdBindVertexBuffers2;
    dt->CmdBindIndexBuffer = tu_a5xx_CmdBindIndexBuffer;
    dt->CmdPushConstants = tu_a5xx_CmdPushConstants;
    dt->CmdSetViewport = tu_a5xx_CmdSetViewport;
+   dt->CmdSetViewportWithCount = tu_a5xx_CmdSetViewportWithCount;
+   dt->CmdSetViewportWithCountEXT = tu_a5xx_CmdSetViewportWithCount;
    dt->CmdSetScissor = tu_a5xx_CmdSetScissor;
+   dt->CmdSetScissorWithCount = tu_a5xx_CmdSetScissorWithCount;
+   dt->CmdSetScissorWithCountEXT = tu_a5xx_CmdSetScissorWithCount;
    dt->CmdSetLineWidth = tu_a5xx_CmdSetLineWidth;
    dt->CmdSetDepthBias = tu_a5xx_CmdSetDepthBias;
    dt->CmdSetBlendConstants = tu_a5xx_CmdSetBlendConstants;
    dt->CmdSetDepthBounds = tu_a5xx_CmdSetDepthBounds;
+   dt->CmdSetDepthBoundsTestEnable = tu_a5xx_CmdSetDepthBoundsTestEnable;
+   dt->CmdSetDepthBoundsTestEnableEXT = tu_a5xx_CmdSetDepthBoundsTestEnable;
+   dt->CmdSetDepthTestEnable = tu_a5xx_CmdSetDepthTestEnable;
+   dt->CmdSetDepthTestEnableEXT = tu_a5xx_CmdSetDepthTestEnable;
+   dt->CmdSetDepthWriteEnable = tu_a5xx_CmdSetDepthWriteEnable;
+   dt->CmdSetDepthWriteEnableEXT = tu_a5xx_CmdSetDepthWriteEnable;
+   dt->CmdSetDepthCompareOp = tu_a5xx_CmdSetDepthCompareOp;
+   dt->CmdSetDepthCompareOpEXT = tu_a5xx_CmdSetDepthCompareOp;
+   dt->CmdSetCullMode = tu_a5xx_CmdSetCullMode;
+   dt->CmdSetCullModeEXT = tu_a5xx_CmdSetCullMode;
+   dt->CmdSetFrontFace = tu_a5xx_CmdSetFrontFace;
+   dt->CmdSetFrontFaceEXT = tu_a5xx_CmdSetFrontFace;
+   dt->CmdSetPrimitiveTopology = tu_a5xx_CmdSetPrimitiveTopology;
+   dt->CmdSetPrimitiveTopologyEXT = tu_a5xx_CmdSetPrimitiveTopology;
+   dt->CmdSetStencilTestEnable = tu_a5xx_CmdSetStencilTestEnable;
+   dt->CmdSetStencilTestEnableEXT = tu_a5xx_CmdSetStencilTestEnable;
+   dt->CmdSetStencilOp = tu_a5xx_CmdSetStencilOp;
+   dt->CmdSetStencilOpEXT = tu_a5xx_CmdSetStencilOp;
    dt->CmdSetStencilCompareMask = tu_a5xx_CmdSetStencilCompareMask;
    dt->CmdSetStencilWriteMask = tu_a5xx_CmdSetStencilWriteMask;
    dt->CmdSetStencilReference = tu_a5xx_CmdSetStencilReference;

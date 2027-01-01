@@ -57,6 +57,7 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
       .KHR_timeline_semaphore = true,
       .KHR_variable_pointers = true,
       .EXT_custom_border_color = true,
+      .EXT_extended_dynamic_state = true,
       .EXT_index_type_uint8 = true,
       .EXT_physical_device_drm = !strcmp(device->instance->knl->name, "kgsl") ? false : true,
       .EXT_pipeline_creation_cache_control = true,
@@ -94,9 +95,10 @@ tu_a5xx_get_features(struct tu_physical_device *pdevice,
    /* Vulkan 1.1 / timeline semaphores (handled via vk_sync in tu_knl_drm_msm) */
    features->timelineSemaphore = true;
 
-   /* VK_EXT_custom_border_color / VK_EXT_index_type_uint8 / cache control */
+   /* VK_EXT_custom_border_color / VK_EXT_extended_dynamic_state / index8 / cache */
    features->customBorderColors = true;
    features->customBorderColorWithoutFormat = true;
+   features->extendedDynamicState = true;
    features->indexTypeUint8 = true;
    features->pipelineCreationCacheControl = true;
 }
