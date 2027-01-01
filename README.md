@@ -19,7 +19,7 @@ Experimental **Vulkan (Turnip `a5xx` bring-up)** and **tuned Freedreno (`a5xx`)*
 ## Branches
 
 - **`main`** (`76ccaf1`): Mesa 26.3.2 base with tuned Gallium `fd5` fixes (`TILE5_3` swap/linear demotion, LRZ hardening, GMEM alignment, DRM modifier handling).
-- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M16** on top of `main`).
+- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M17** on top of `main`).
 
 ---
 
@@ -59,20 +59,22 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 - [x] **M14 (`ccb2971`):** `pipeline_mutex` for parallel shader compilation, `KHR_maintenance2` + `KHR_multiview` (`KHR_create_renderpass2` deps), recycled cmdbuf upload arena (max 32 chunks) & `a5xx_draw_cache` state dirty-tracking
 - [x] **M15 (`c937225`):** Vulkan `1.1.363` core, `KHR_timeline_semaphore` (`vk_sync`), VK 1.1 properties/overrides & `auto_sysmem` heuristic fix (keep `depth_rw` passes in GMEM)
 - [x] **M16 (`798e9c6`):** Symmetric 16-bit packed UNORM formats (`R4G4B4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `R5G5B5A1`) fixing Azahar 3DS scaled `CmdBlitImage` on `VK_FORMAT_R4G4B4A4_UNORM_PACK16`
+- [x] **M17 (`7b7b49d`):** `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` (`A5XX_TEX_BUFFER` / `A5XX_TEX_CONST_2_BUFFER`), `VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, `CopyDescriptorSet` `dst->gen++`, and expanded `a5xx_pipe2tex` / `a5xx_pipe2vtx` formats (fixing Azahar PICA LUT bindings & unlocking *Digimon World Re-Digitize Decode* opening FMV)
 
 ---
 
-## Verified Test Results (`FD506`, M16)
+## Verified Test Results (`FD506`, M17)
 
 - **Driver identity:** `driverName = turnip-a5xx`, `apiVersion = 1.1.363`, `driverVersion = 26.3.2`
 - **Correctness suites (zero `dmesg` GPU/IOMMU faults):**
+  - `test_m17`: **PASS** (`RGBA8` + `RG8` `uniform samplerBuffer` `texelFetch` exact match `(255,128,16,255)` in GMEM & `NO_GMEM`)
   - `test_m16`: **16/16 PASS** (`R4G4B4A4`, `B4G4R4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `B5G6R5`, `A1R5G5B5`, `A1B5G5R5` × `LINEAR`/`TILE5_3`, GMEM & `NO_GMEM`: copy round-trip, scaled blit, `vkCmdClearColorImage`, RP `LOAD_OP_CLEAR`)
   - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1`
   - `test_gmem`: **7/7 PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1`
   - `test_m12`: **PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1` (`KHR` exts, `RenderPass2`, negative viewport height)
-  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* dual-screen Bandai Namco / Bandai logo rendered cleanly via `~/.var/app/org.azahar_emu.Azahar/config/vulkan/icd.d/00-turnip-a5xx.json`)
+  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* full-color opening FMV at `62–64%` speed / `18–19 FPS`, zero `TU: error:`, via `~/.var/app/org.azahar_emu.Azahar/config/vulkan/icd.d/00-turnip-a5xx.json`)
 - **Headless 1080p benchmarks** *(use `--winsys headless`; Xorg present overhead caps XCB `vkmark`)*:
-  - `1080p 16L blend+D32_SFLOAT`: **32.43 FPS (30.832 ms/frame)**
+  - `1080p 16L blend+D32_SFLOAT`: **32.46 FPS (30.808 ms/frame)**
   - `vkmark --winsys headless -s 1920x1080`: Score **470** (`vertex` 512/517, `texture` 532/525, `shading` 492/492/488/494, `effect2d` 235/74, `desktop` 400, `cube` 687, `clear` 667)
 
 ---
