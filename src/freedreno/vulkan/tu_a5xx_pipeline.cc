@@ -2341,6 +2341,12 @@ tu_a5xx_CreateSampler(VkDevice _dev,
       .unnorm_coords = info->unnormalizedCoordinates != 0,
       .border_color = info->borderColor,
    };
+   const VkSamplerCustomBorderColorCreateInfoEXT *cbc =
+      vk_find_struct_const(info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+   if (cbc) {
+      memcpy(d.custom_border_f, cbc->customBorderColor.float32, sizeof(d.custom_border_f));
+      memcpy(d.custom_border_u, cbc->customBorderColor.uint32, sizeof(d.custom_border_u));
+   }
    tu_a5xx_hw_pack_sampler(&s->hw, &d);
    *out = tu_a5xx_sampler_to_handle(s);
    return VK_SUCCESS;
@@ -3031,14 +3037,20 @@ tu_a5xx_CreateGraphicsPipelines(VkDevice _dev,
 {
    VK_FROM_HANDLE(tu_device, dev, _dev);
    VkResult ret = VK_SUCCESS;
+   bool compile_required = false;
    for (uint32_t i = 0; i < createInfoCount; i++) {
+      if (pCreateInfos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         pPipelines[i] = VK_NULL_HANDLE;
+         compile_required = true;
+         continue;
+      }
       VkResult r = a5xx_create_graphics_pipeline(dev, &pCreateInfos[i], alloc, &pPipelines[i]);
       if (r != VK_SUCCESS) {
          pPipelines[i] = VK_NULL_HANDLE;
          ret = r;
       }
    }
-   return ret;
+   return (ret == VK_SUCCESS && compile_required) ? VK_PIPELINE_COMPILE_REQUIRED : ret;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3174,7 +3186,8 @@ tu_a5xx_CmdBindIndexBuffer(VkCommandBuffer _cmd,
    struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
    st->ib = buf;
    st->ib_offset = offset;
-   st->ib_size = (indexType == VK_INDEX_TYPE_UINT16) ? 2 : 4;
+   st->ib_size = (indexType == VK_INDEX_TYPE_UINT8_EXT) ? 1 :
+                 ((indexType == VK_INDEX_TYPE_UINT16) ? 2 : 4);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3413,14 +3426,20 @@ tu_a5xx_CreateComputePipelines(VkDevice _dev,
 {
    VK_FROM_HANDLE(tu_device, dev, _dev);
    VkResult ret = VK_SUCCESS;
+   bool compile_required = false;
    for (uint32_t i = 0; i < createInfoCount; i++) {
+      if (pCreateInfos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         pPipelines[i] = VK_NULL_HANDLE;
+         compile_required = true;
+         continue;
+      }
       VkResult r = a5xx_create_compute_pipeline(dev, &pCreateInfos[i], alloc, &pPipelines[i]);
       if (r != VK_SUCCESS) {
          pPipelines[i] = VK_NULL_HANDLE;
          ret = r;
       }
    }
-   return ret;
+   return (ret == VK_SUCCESS && compile_required) ? VK_PIPELINE_COMPILE_REQUIRED : ret;
 }
 
 static void

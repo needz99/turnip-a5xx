@@ -217,6 +217,8 @@ struct tu_a5xx_hw_sampler_desc {
    uint32_t compare_op; /* VkCompareOp */
    bool unnorm_coords;
    uint32_t border_color; /* VkBorderColor */
+   float custom_border_f[4];
+   uint32_t custom_border_u[4];
 };
 
 struct tu_a5xx_hw_sampler {

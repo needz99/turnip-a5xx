@@ -182,27 +182,35 @@ a5xx_emit_byte_copy_range(struct tu_cs *cs, uint64_t dst_raw, uint64_t src_raw, 
 static void
 a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
                          struct tu_cs *cs,
-                         uint64_t buf_iova, uint32_t buf_row_bytes,
+                         uint64_t buf_iova, uint32_t buf_row_texels,
                          const struct tu_image *img,
                          const VkBufferImageCopy2 *region,
                          bool buf_to_img)
 {
    const struct fdl_layout *layout = &img->layout[0];
    const enum pipe_format pfmt = vk_format_to_pipe_format(img->vk.format);
+   const bool is_compressed = util_format_is_compressed(pfmt);
+   const uint32_t bw = util_format_get_blockwidth(pfmt);
+   const uint32_t bh = util_format_get_blockheight(pfmt);
    const uint32_t cpp = layout->cpp;
    const uint32_t level = region->imageSubresource.mipLevel;
    const uint32_t tile_mode = fdl_tile_mode(layout, level);
    const uint32_t img_pitch = fdl_pitch(layout, level);
    const uint32_t img_array_pitch = layout->slices[level].size0;
-   const uint32_t width = region->imageExtent.width;
-   const uint32_t height = region->imageExtent.height;
+   const uint32_t width = util_format_get_nblocksx(pfmt, region->imageExtent.width);
+   const uint32_t height = util_format_get_nblocksy(pfmt, region->imageExtent.height);
    const uint32_t depth = region->imageExtent.depth;
    const uint32_t layer_count = region->imageSubresource.layerCount;
    const uint32_t copy_bytes = width * cpp;
-   const uint32_t row_bytes = buf_row_bytes ? buf_row_bytes : copy_bytes;
-   const uint32_t buf_img_h =
-      region->bufferImageHeight ? region->bufferImageHeight : height;
+   const uint32_t row_bytes = buf_row_texels
+      ? util_format_get_nblocksx(pfmt, buf_row_texels) * cpp
+      : copy_bytes;
+   const uint32_t buf_img_h = region->bufferImageHeight
+      ? util_format_get_nblocksy(pfmt, region->bufferImageHeight)
+      : height;
    const uint32_t slice_bytes = buf_img_h * row_bytes;
+   const uint32_t ix_blk = (uint32_t)region->imageOffset.x / bw;
+   const uint32_t iy_blk = (uint32_t)region->imageOffset.y / bh;
 
    if (width == 0 || height == 0)
       return;
@@ -211,6 +219,7 @@ a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
    const uint64_t buf_base = buf_base_raw & ~UINT64_C(0x3f);
    const uint32_t buf_shift_bytes = (uint32_t)(buf_base_raw - buf_base);
    const bool can_blit2d =
+      !is_compressed &&
       tu_a5xx_hw_can_blit2d_cpp(cpp) &&
       (tile_mode == 0 || tu_a5xx_hw_can_copy_format(pfmt)) &&
       (row_bytes % 64 == 0) &&
@@ -310,7 +319,7 @@ a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
    }
 
    if ((copy_bytes % 4 == 0) && (region->bufferOffset % 4 == 0) &&
-       (row_bytes % 4 == 0) && ((region->imageOffset.x * cpp) % 4 == 0)) {
+       (row_bytes % 4 == 0) && ((ix_blk * cpp) % 4 == 0)) {
       const uint32_t slices = MAX2(depth, layer_count);
       for (uint32_t z = 0; z < slices; z++) {
          const uint32_t layer =
@@ -322,8 +331,8 @@ a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
             const uint64_t b_row =
                buf_base_raw + (uint64_t)z * slice_bytes + (uint64_t)y * row_bytes;
             const uint64_t i_row =
-               iaddr + (uint64_t)(region->imageOffset.y + y) * img_pitch +
-               (uint64_t)region->imageOffset.x * cpp;
+               iaddr + (uint64_t)(iy_blk + y) * img_pitch +
+               (uint64_t)ix_blk * cpp;
             if (buf_to_img)
                a5xx_emit_mem_to_mem(cs, i_row, b_row, copy_bytes / 4);
             else
@@ -348,8 +357,8 @@ a5xx_copy_linear_buf_img(struct tu_cmd_buffer *cmd,
          const uint64_t b_row =
             buf_base_raw + (uint64_t)z * slice_bytes + (uint64_t)y * row_bytes;
          const uint64_t i_row =
-            iaddr + (uint64_t)(region->imageOffset.y + y) * img_pitch +
-            (uint64_t)region->imageOffset.x * cpp;
+            iaddr + (uint64_t)(iy_blk + y) * img_pitch +
+            (uint64_t)ix_blk * cpp;
          if (buf_to_img)
             a5xx_emit_byte_copy_range(cs, i_row, b_row, copy_bytes);
          else
@@ -856,12 +865,11 @@ tu_a5xx_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_image, src, pInfo->srcImage);
    VK_FROM_HANDLE(tu_buffer, dst, pInfo->dstBuffer);
-   const uint32_t cpp = src->layout[0].cpp;
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
       a5xx_copy_linear_buf_img(cmd, &cmd->cs, dst->vk.device_address,
-                               reg->bufferRowLength * cpp,
+                               reg->bufferRowLength,
                                src, reg, false);
    }
 }
@@ -903,12 +911,11 @@ tu_a5xx_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_buffer, src, pInfo->srcBuffer);
    VK_FROM_HANDLE(tu_image, dst, pInfo->dstImage);
-   const uint32_t cpp = dst->layout[0].cpp;
 
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *reg = &pInfo->pRegions[r];
       a5xx_copy_linear_buf_img(cmd, &cmd->cs, src->vk.device_address,
-                               reg->bufferRowLength * cpp,
+                               reg->bufferRowLength,
                                dst, reg, true);
    }
 }
@@ -954,6 +961,56 @@ tu_a5xx_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    const enum pipe_format spfmt = vk_format_to_pipe_format(src->vk.format);
    const enum pipe_format dpfmt = vk_format_to_pipe_format(dst->vk.format);
+   if (util_format_is_compressed(spfmt) || util_format_is_compressed(dpfmt)) {
+      a5xx_emit_blit2d_setup(cs);
+      const uint32_t scpp = src->layout[0].cpp;
+      const uint32_t dcpp = dst->layout[0].cpp;
+      const uint32_t sbw = util_format_get_blockwidth(spfmt);
+      const uint32_t sbh = util_format_get_blockheight(spfmt);
+      const uint32_t dbw = util_format_get_blockwidth(dpfmt);
+      const uint32_t dbh = util_format_get_blockheight(dpfmt);
+      for (uint32_t r = 0; r < pInfo->regionCount; r++) {
+         const VkImageCopy2 *reg = &pInfo->pRegions[r];
+         const uint32_t slevel = reg->srcSubresource.mipLevel;
+         const uint32_t dlevel = reg->dstSubresource.mipLevel;
+         const struct fdl_layout *sl = &src->layout[0];
+         const struct fdl_layout *dl = &dst->layout[0];
+         const uint32_t spitch = fdl_pitch(sl, slevel);
+         const uint32_t dpitch = fdl_pitch(dl, dlevel);
+         const uint32_t sarr = sl->slices[slevel].size0;
+         const uint32_t darr = dl->slices[dlevel].size0;
+         const uint32_t copy_bytes = util_format_get_nblocksx(spfmt, reg->extent.width) * scpp;
+         const uint32_t nby = util_format_get_nblocksy(spfmt, reg->extent.height);
+         const uint32_t slices = MAX2(reg->extent.depth, reg->srcSubresource.layerCount);
+         for (uint32_t z = 0; z < slices; z++) {
+            const uint32_t slayer =
+               reg->srcSubresource.baseArrayLayer + (reg->extent.depth > 1 ? 0 : z);
+            const uint32_t dlayer =
+               reg->dstSubresource.baseArrayLayer + (reg->extent.depth > 1 ? 0 : z);
+            const uint64_t sbase =
+               src->iova + a5xx_image_offset(src, 0, slevel, slayer) +
+               (uint64_t)(reg->extent.depth > 1 ? reg->srcOffset.z + z : 0) * sarr;
+            const uint64_t dbase =
+               dst->iova + a5xx_image_offset(dst, 0, dlevel, dlayer) +
+               (uint64_t)(reg->extent.depth > 1 ? reg->dstOffset.z + z : 0) * darr;
+            for (uint32_t y = 0; y < nby; y++) {
+               const uint64_t srow = sbase +
+                  (uint64_t)((uint32_t)reg->srcOffset.y / sbh + y) * spitch +
+                  (uint64_t)((uint32_t)reg->srcOffset.x / sbw) * scpp;
+               const uint64_t drow = dbase +
+                  (uint64_t)((uint32_t)reg->dstOffset.y / dbh + y) * dpitch +
+                  (uint64_t)((uint32_t)reg->dstOffset.x / dbw) * dcpp;
+               if ((copy_bytes % 4 == 0) && (srow % 4 == 0) && (drow % 4 == 0))
+                  a5xx_emit_mem_to_mem(cs, drow, srow, copy_bytes / 4);
+               else
+                  a5xx_emit_byte_copy_range(cs, drow, srow, copy_bytes);
+            }
+         }
+      }
+      tu_cs_reserve(cs, 1);
+      cs->cur += tu_a5xx_hw_wfi(cs->cur);
+      return;
+   }
    if (!tu_a5xx_hw_can_copy_format(spfmt) ||
        !tu_a5xx_hw_can_copy_format(dpfmt)) {
       mesa_loge("tu-a5xx: unsupported CmdCopyImage format");

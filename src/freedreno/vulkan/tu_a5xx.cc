@@ -56,7 +56,10 @@ tu_a5xx_get_device_extensions(const struct tu_physical_device *device,
 #endif
       .KHR_timeline_semaphore = true,
       .KHR_variable_pointers = true,
+      .EXT_custom_border_color = true,
+      .EXT_index_type_uint8 = true,
       .EXT_physical_device_drm = !strcmp(device->instance->knl->name, "kgsl") ? false : true,
+      .EXT_pipeline_creation_cache_control = true,
    } };
 }
 
@@ -82,6 +85,7 @@ tu_a5xx_get_features(struct tu_physical_device *pdevice,
    features->samplerAnisotropy = true;
    features->textureCompressionETC2 = true;
    features->textureCompressionASTC_LDR = true;
+   features->textureCompressionBC = true;
    features->occlusionQueryPrecise = true;
    features->fragmentStoresAndAtomics = true;
    features->shaderClipDistance = true;
@@ -89,6 +93,12 @@ tu_a5xx_get_features(struct tu_physical_device *pdevice,
 
    /* Vulkan 1.1 / timeline semaphores (handled via vk_sync in tu_knl_drm_msm) */
    features->timelineSemaphore = true;
+
+   /* VK_EXT_custom_border_color / VK_EXT_index_type_uint8 / cache control */
+   features->customBorderColors = true;
+   features->customBorderColorWithoutFormat = true;
+   features->indexTypeUint8 = true;
+   features->pipelineCreationCacheControl = true;
 }
 
 void
@@ -219,6 +229,9 @@ tu_a5xx_get_properties(struct tu_physical_device *pdevice,
    props->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
    props->maxMultiviewViewCount = 0;
    props->maxMultiviewInstanceIndex = 0;
+
+   /* VK_EXT_custom_border_color */
+   props->maxCustomBorderColorSamplers = 16;
 
    props->apiVersion = VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION);
    props->driverVersion = vk_get_driver_version();

@@ -428,6 +428,91 @@ a5xx_pipe2tex(enum pipe_format format)
       return TFMT5_10_10_10_2_UINT;
    case PIPE_FORMAT_R11G11B10_FLOAT: return TFMT5_11_11_10_FLOAT;
    case PIPE_FORMAT_R9G9B9E5_FLOAT: return TFMT5_9_9_9_E5_FLOAT;
+   /* Compressed formats (matching fd5_format.c) */
+   case PIPE_FORMAT_ETC1_RGB8: return TFMT5_ETC1;
+   case PIPE_FORMAT_ETC2_RGB8:
+   case PIPE_FORMAT_ETC2_SRGB8:
+      return TFMT5_ETC2_RGB8;
+   case PIPE_FORMAT_ETC2_RGB8A1:
+   case PIPE_FORMAT_ETC2_SRGB8A1:
+      return TFMT5_ETC2_RGB8A1;
+   case PIPE_FORMAT_ETC2_RGBA8:
+   case PIPE_FORMAT_ETC2_SRGBA8:
+      return TFMT5_ETC2_RGBA8;
+   case PIPE_FORMAT_ETC2_R11_UNORM: return TFMT5_ETC2_R11_UNORM;
+   case PIPE_FORMAT_ETC2_R11_SNORM: return TFMT5_ETC2_R11_SNORM;
+   case PIPE_FORMAT_ETC2_RG11_UNORM: return TFMT5_ETC2_RG11_UNORM;
+   case PIPE_FORMAT_ETC2_RG11_SNORM: return TFMT5_ETC2_RG11_SNORM;
+   case PIPE_FORMAT_DXT1_RGB:
+   case PIPE_FORMAT_DXT1_SRGB:
+   case PIPE_FORMAT_DXT1_RGBA:
+   case PIPE_FORMAT_DXT1_SRGBA:
+      return TFMT5_DXT1;
+   case PIPE_FORMAT_DXT3_RGBA:
+   case PIPE_FORMAT_DXT3_SRGBA:
+      return TFMT5_DXT3;
+   case PIPE_FORMAT_DXT5_RGBA:
+   case PIPE_FORMAT_DXT5_SRGBA:
+      return TFMT5_DXT5;
+   case PIPE_FORMAT_RGTC1_UNORM:
+   case PIPE_FORMAT_LATC1_UNORM:
+      return TFMT5_RGTC1_UNORM;
+   case PIPE_FORMAT_RGTC1_SNORM:
+   case PIPE_FORMAT_LATC1_SNORM:
+      return TFMT5_RGTC1_SNORM;
+   case PIPE_FORMAT_RGTC2_UNORM:
+   case PIPE_FORMAT_LATC2_UNORM:
+      return TFMT5_RGTC2_UNORM;
+   case PIPE_FORMAT_RGTC2_SNORM:
+   case PIPE_FORMAT_LATC2_SNORM:
+      return TFMT5_RGTC2_SNORM;
+   case PIPE_FORMAT_BPTC_RGBA_UNORM:
+   case PIPE_FORMAT_BPTC_SRGBA:
+      return TFMT5_BPTC;
+   case PIPE_FORMAT_BPTC_RGB_FLOAT: return TFMT5_BPTC_FLOAT;
+   case PIPE_FORMAT_BPTC_RGB_UFLOAT: return TFMT5_BPTC_UFLOAT;
+   case PIPE_FORMAT_ASTC_4x4:
+   case PIPE_FORMAT_ASTC_4x4_SRGB:
+      return TFMT5_ASTC_4x4;
+   case PIPE_FORMAT_ASTC_5x4:
+   case PIPE_FORMAT_ASTC_5x4_SRGB:
+      return TFMT5_ASTC_5x4;
+   case PIPE_FORMAT_ASTC_5x5:
+   case PIPE_FORMAT_ASTC_5x5_SRGB:
+      return TFMT5_ASTC_5x5;
+   case PIPE_FORMAT_ASTC_6x5:
+   case PIPE_FORMAT_ASTC_6x5_SRGB:
+      return TFMT5_ASTC_6x5;
+   case PIPE_FORMAT_ASTC_6x6:
+   case PIPE_FORMAT_ASTC_6x6_SRGB:
+      return TFMT5_ASTC_6x6;
+   case PIPE_FORMAT_ASTC_8x5:
+   case PIPE_FORMAT_ASTC_8x5_SRGB:
+      return TFMT5_ASTC_8x5;
+   case PIPE_FORMAT_ASTC_8x6:
+   case PIPE_FORMAT_ASTC_8x6_SRGB:
+      return TFMT5_ASTC_8x6;
+   case PIPE_FORMAT_ASTC_8x8:
+   case PIPE_FORMAT_ASTC_8x8_SRGB:
+      return TFMT5_ASTC_8x8;
+   case PIPE_FORMAT_ASTC_10x5:
+   case PIPE_FORMAT_ASTC_10x5_SRGB:
+      return TFMT5_ASTC_10x5;
+   case PIPE_FORMAT_ASTC_10x6:
+   case PIPE_FORMAT_ASTC_10x6_SRGB:
+      return TFMT5_ASTC_10x6;
+   case PIPE_FORMAT_ASTC_10x8:
+   case PIPE_FORMAT_ASTC_10x8_SRGB:
+      return TFMT5_ASTC_10x8;
+   case PIPE_FORMAT_ASTC_10x10:
+   case PIPE_FORMAT_ASTC_10x10_SRGB:
+      return TFMT5_ASTC_10x10;
+   case PIPE_FORMAT_ASTC_12x10:
+   case PIPE_FORMAT_ASTC_12x10_SRGB:
+      return TFMT5_ASTC_12x10;
+   case PIPE_FORMAT_ASTC_12x12:
+   case PIPE_FORMAT_ASTC_12x12_SRGB:
+      return TFMT5_ASTC_12x12;
    default:
       return TFMT5_NONE;
    }
@@ -2173,7 +2258,8 @@ tu_a5xx_hw_pack_sampler(struct tu_a5xx_hw_sampler *out,
    if (d->compare_enable)
       out->texsamp[1] |= A5XX_TEX_SAMP_1_COMPARE_FUNC(vk_cmp_to_a5xx(d->compare_op));
 
-   /* VkBorderColor enum: 0/1 transparent black, 2/3 opaque black, 4/5 opaque white */
+   /* VkBorderColor enum: 0/1 transparent black, 2/3 opaque black, 4/5 opaque white,
+    * 1000287003/1000287004 float/int custom EXT */
    switch (d->border_color) {
    case 2: out->border_f[3] = 1.0f; break;
    case 3: out->border_u[3] = 1; out->border_is_int = true; break;
@@ -2185,6 +2271,13 @@ tu_a5xx_hw_pack_sampler(struct tu_a5xx_hw_sampler *out,
       out->border_is_int = true;
       break;
    case 1: out->border_is_int = true; break;
+   case 1000287003u: /* VK_BORDER_COLOR_FLOAT_CUSTOM_EXT */
+      memcpy(out->border_f, d->custom_border_f, sizeof(out->border_f));
+      break;
+   case 1000287004u: /* VK_BORDER_COLOR_INT_CUSTOM_EXT */
+      memcpy(out->border_u, d->custom_border_u, sizeof(out->border_u));
+      out->border_is_int = true;
+      break;
    default: break;
    }
 }
@@ -2329,7 +2422,9 @@ tu_a5xx_hw_pack_border_color(void *dst128,
          e->fp32[c] = s->border_u[c];
          e->fp16[c] = (uint16_t)s->border_u[c];
          e->ui16[c] = (uint16_t)s->border_u[c];
+         e->si16[c] = (int16_t)s->border_u[c];
          e->ui8[c] = (uint8_t)s->border_u[c];
+         e->si8[c] = (int8_t)s->border_u[c];
       } else {
          float f = s->border_f[c];
          float f_u = CLAMP(f, 0.f, 1.f);
@@ -2341,6 +2436,19 @@ tu_a5xx_hw_pack_border_color(void *dst128,
          e->si16[c] = (int16_t)(f_s * 0x7fff);
          e->ui8[c] = (uint8_t)(f_u * 0xff);
          e->si8[c] = (int8_t)(f_s * 0x7f);
+         if (c == 1)
+            e->rgb565 |= (uint16_t)((int)(f_u * 0x3f) << 5);
+         else if (c < 3)
+            e->rgb565 |= (uint16_t)((int)(f_u * 0x1f) << (c ? 11 : 0));
+         if (c == 3)
+            e->rgb5a1 |= (f_u > 0.5f) ? 0x8000 : 0;
+         else
+            e->rgb5a1 |= (uint16_t)((int)(f_u * 0x1f) << (c * 5));
+         if (c == 3)
+            e->rgb10a2 |= ((uint32_t)(f_u * 0x3) << 30);
+         else
+            e->rgb10a2 |= ((uint32_t)(f_u * 0x3ff) << (c * 10));
+         e->rgba4 |= (uint16_t)((int)(f_u * 0xf) << (c * 4));
          if (c == 0) e->z24 = (uint32_t)(f_u * 0xffffff);
       }
    }
@@ -2432,7 +2540,8 @@ tu_a5xx_hw_emit_draw_ex(uint32_t *out,
    struct a5xx_buf b = { .start = out, .cur = out };
    const enum pc_di_primtype prim = vk_topo_to_a5xx(vk_topology);
    const enum a4xx_index_size idx_type =
-      (index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT;
+      (index_size == 1) ? INDEX4_SIZE_8_BIT :
+      ((index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT);
    const enum pc_di_src_sel src_sel =
       indexed ? DI_SRC_SEL_DMA : DI_SRC_SEL_AUTO_INDEX;
 
@@ -2503,7 +2612,8 @@ tu_a5xx_hw_emit_draw_indirect(uint32_t *out,
 
    if (indexed) {
       const enum a4xx_index_size idx_type =
-         (index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT;
+         (index_size == 1) ? INDEX4_SIZE_8_BIT :
+         ((index_size == 2) ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT);
       emit_pkt7(&b, CP_DRAW_INDX_INDIRECT, 6);
       emit(&b, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
                CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
