@@ -173,6 +173,8 @@ a5xx_pipe2color(enum pipe_format format)
    case PIPE_FORMAT_R5G5B5A1_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B5G5R5X1_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
       return RB5_R5G5B5A1_UNORM;
    case PIPE_FORMAT_R4G4B4A4_UNORM:
    case PIPE_FORMAT_B4G4R4A4_UNORM:
@@ -543,12 +545,14 @@ a5xx_pipe2swap(enum pipe_format format)
    case PIPE_FORMAT_X8B8G8R8_UNORM:
    case PIPE_FORMAT_A8B8G8R8_SRGB:
    case PIPE_FORMAT_X8B8G8R8_SRGB:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
       return XYZW;
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_A8R8G8B8_UNORM:
    case PIPE_FORMAT_X8R8G8B8_UNORM:
    case PIPE_FORMAT_A8R8G8B8_SRGB:
    case PIPE_FORMAT_X8R8G8B8_SRGB:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
       return ZYXW;
    default:
       return WZYX;
@@ -910,6 +914,12 @@ a5xx_pack_clear_color(enum pipe_format pfmt,
    }
 
    memset(uc, 0, sizeof(*uc));
+   if (pfmt == PIPE_FORMAT_A1B5G5R5_UNORM || pfmt == PIPE_FORMAT_A1R5G5B5_UNORM) {
+      union pipe_color_union raw;
+      memcpy(raw.ui, color_u32, sizeof(raw.ui));
+      util_pack_color_union(PIPE_FORMAT_R5G5B5A1_UNORM, uc, &raw);
+      return;
+   }
    util_pack_color_union(pfmt, uc, &swapped);
 }
 
@@ -1111,6 +1121,8 @@ tu_a5xx_hw_can_tile_format(enum pipe_format pfmt)
    case PIPE_FORMAT_B10G10R10A2_UNORM:
    case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_B10G10R10A2_UINT:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
       return false;
    default:
       break;
