@@ -1033,7 +1033,14 @@ tu_a5xx_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    const enum pipe_format spfmt = vk_format_to_pipe_format(src->vk.format);
    const enum pipe_format dpfmt = vk_format_to_pipe_format(dst->vk.format);
-   if (util_format_is_compressed(spfmt) || util_format_is_compressed(dpfmt)) {
+   const bool raw_same_lin =
+      !util_format_is_compressed(spfmt) && !util_format_is_compressed(dpfmt) &&
+      !util_format_is_depth_or_stencil(spfmt) &&
+      (!tu_a5xx_hw_can_copy_format(spfmt) || !tu_a5xx_hw_can_copy_format(dpfmt)) &&
+      spfmt == dpfmt &&
+      src->layout[0].tile_mode == 0 && dst->layout[0].tile_mode == 0;
+   if (util_format_is_compressed(spfmt) || util_format_is_compressed(dpfmt) ||
+       raw_same_lin) {
       a5xx_emit_blit2d_setup(cs);
       const uint32_t scpp = src->layout[0].cpp;
       const uint32_t dcpp = dst->layout[0].cpp;
@@ -1051,9 +1058,36 @@ tu_a5xx_CmdCopyImage2(VkCommandBuffer commandBuffer,
          const uint32_t dpitch = fdl_pitch(dl, dlevel);
          const uint32_t sarr = sl->slices[slevel].size0;
          const uint32_t darr = dl->slices[dlevel].size0;
-         const uint32_t copy_bytes = util_format_get_nblocksx(spfmt, reg->extent.width) * scpp;
+         const uint32_t nx = util_format_get_nblocksx(spfmt, reg->extent.width);
+         const uint32_t copy_bytes = nx * scpp;
          const uint32_t nby = util_format_get_nblocksy(spfmt, reg->extent.height);
          const uint32_t slices = MAX2(reg->extent.depth, reg->srcSubresource.layerCount);
+         if (raw_same_lin && tu_a5xx_hw_can_blit2d_cpp(scpp) &&
+             (spitch % 64 == 0) && (dpitch % 64 == 0) &&
+             nx > 0 && nby > 0) {
+            for (uint32_t z = 0; z < slices; z++) {
+               const uint32_t slayer =
+                  reg->srcSubresource.baseArrayLayer + (reg->extent.depth > 1 ? 0 : z);
+               const uint32_t dlayer =
+                  reg->dstSubresource.baseArrayLayer + (reg->extent.depth > 1 ? 0 : z);
+               const uint64_t saddr =
+                  src->iova + a5xx_image_offset(src, 0, slevel, slayer) +
+                  (uint64_t)(reg->extent.depth > 1 ? reg->srcOffset.z + z : 0) * sarr;
+               const uint64_t daddr =
+                  dst->iova + a5xx_image_offset(dst, 0, dlevel, dlayer) +
+                  (uint64_t)(reg->extent.depth > 1 ? reg->dstOffset.z + z : 0) * darr;
+               tu_cs_reserve(cs, A5XX_MAX_BLIT2D_COPY_DWORDS);
+               cs->cur += tu_a5xx_hw_blit2d_copy_raw(
+                  cs->cur, scpp,
+                  saddr, spitch, sarr,
+                  reg->srcOffset.x, reg->srcOffset.y,
+                  reg->srcOffset.x + nx - 1, reg->srcOffset.y + nby - 1,
+                  daddr, dpitch, darr,
+                  reg->dstOffset.x, reg->dstOffset.y,
+                  reg->dstOffset.x + nx - 1, reg->dstOffset.y + nby - 1);
+            }
+            continue;
+         }
          for (uint32_t z = 0; z < slices; z++) {
             const uint32_t slayer =
                reg->srcSubresource.baseArrayLayer + (reg->extent.depth > 1 ? 0 : z);
@@ -1085,7 +1119,9 @@ tu_a5xx_CmdCopyImage2(VkCommandBuffer commandBuffer,
    }
    if (!tu_a5xx_hw_can_copy_format(spfmt) ||
        !tu_a5xx_hw_can_copy_format(dpfmt)) {
-      mesa_loge("tu-a5xx: unsupported CmdCopyImage format");
+      mesa_loge("tu-a5xx: unsupported CmdCopyImage format %s (tile=%u) -> %s (tile=%u)",
+                util_format_name(spfmt), src->layout[0].tile_mode,
+                util_format_name(dpfmt), dst->layout[0].tile_mode);
       return;
    }
 

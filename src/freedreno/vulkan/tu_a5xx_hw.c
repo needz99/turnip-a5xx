@@ -366,6 +366,9 @@ a5xx_pipe2tex(enum pipe_format format)
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B5G5R5X1_UNORM:
       return TFMT5_5_5_5_1_UNORM;
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+      return (enum a5xx_tex_fmt)0x0c; /* TFMT5_1_5_5_5_UNORM, verified on FD506 */
    case PIPE_FORMAT_R4G4B4A4_UNORM:
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_A4R4G4B4_UNORM:
@@ -681,8 +684,9 @@ emit_blit2d_copy_impl(struct a5xx_buf *b,
            A5XX_RB_2D_SRC_INFO_TILE_MODE(stile) |
            A5XX_RB_2D_SRC_INFO_COLOR_SWAP(sswap));
    emit_qw(b, saddr);
+   /* ARRAY_PITCH is 16 bits shr=6 (max 0x3fffc0); avoid wrapping >= 4 MiB sizes. */
    emit(b, A5XX_RB_2D_SRC_SIZE_PITCH(spitch) |
-           A5XX_RB_2D_SRC_SIZE_ARRAY_PITCH(sarr));
+           A5XX_RB_2D_SRC_SIZE_ARRAY_PITCH((sarr > 0x3fffc0u ? 0u : sarr)));
    for (int i = 0; i < 5; i++)
       emit(b, 0x0);
 
@@ -697,7 +701,7 @@ emit_blit2d_copy_impl(struct a5xx_buf *b,
            A5XX_RB_2D_DST_INFO_COLOR_SWAP(dswap));
    emit_qw(b, daddr);
    emit(b, A5XX_RB_2D_DST_SIZE_PITCH(dpitch) |
-           A5XX_RB_2D_DST_SIZE_ARRAY_PITCH(darr));
+           A5XX_RB_2D_DST_SIZE_ARRAY_PITCH((darr > 0x3fffc0u ? 0u : darr)));
    for (int i = 0; i < 5; i++)
       emit(b, 0x0);
 
@@ -2353,8 +2357,19 @@ tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
 
    const struct util_format_description *desc = util_format_description(pfmt);
    unsigned char rswiz[4];
-   if (tile_mode_u32 != 0 && pfmt != PIPE_FORMAT_X24S8_UINT &&
-       a5xx_pipe2swap(pfmt) != WZYX) {
+   if (pfmt == PIPE_FORMAT_A1B5G5R5_UNORM) {
+      /* TFMT5_1_5_5_5_UNORM (0x0c) outputs (B[5:1], G[10:6], R[15:11], A[0]) on FD506. */
+      const unsigned char s1555[4] = {
+         PIPE_SWIZZLE_Z, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X, PIPE_SWIZZLE_W,
+      };
+      util_format_compose_swizzles(s1555, swiz, rswiz);
+   } else if (pfmt == PIPE_FORMAT_A1R5G5B5_UNORM) {
+      const unsigned char s1555[4] = {
+         PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
+      };
+      util_format_compose_swizzles(s1555, swiz, rswiz);
+   } else if (tile_mode_u32 != 0 && pfmt != PIPE_FORMAT_X24S8_UINT &&
+              a5xx_pipe2swap(pfmt) != WZYX) {
       /* Tiled RB/BLIT2D resolves ignore COLOR_SWAP and store canonical WZYX. */
       const unsigned char tiled_swiz[4] = {
          PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
