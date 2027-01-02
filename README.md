@@ -12,7 +12,7 @@ Experimental **Vulkan (Turnip `a5xx` bring-up)** and **tuned Freedreno (`a5xx`)*
 > ### AI-Assisted Development Notice
 > This repository is **AI-assisted** (`ai-assisted`): code exploration, patch drafting, and boilerplate generation are performed with AI tooling under human supervision, hardware debugging, and on-device testing on physical Adreno 506 silicon.
 >
-> **Status:** Experimental bring-up (`a5xx-vulkan-wip`). Vulkan `1.1.363` renders `vkcube --validate`, `vkmark`, RetroArch XMB, PPSSPP (`rROOTAGE`, `Cave Story`), and Azahar 3DS (*Digimon World Re-Digitize Decode*) on `FD506` with zero GPU/IOMMU faults in tests. Contributions, code reviews, register corrections, and reports from other `a5xx` users are very welcome!
+> **Status:** Experimental bring-up (`a5xx-vulkan-wip`). Vulkan `1.1.363` passes `vkcube --validate`, `vkmark`, and `FD506` hardware test suites with zero GPU/IOMMU faults. Contributions, code reviews, register corrections, and reports from other `a5xx` users are very welcome!
 
 ---
 
@@ -58,15 +58,15 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 - [x] **M13 (`5a94b77`):** `TILE5_3` optimal 2D textures & color render targets (canonical `WZYX` swizzle/clear swap handling & unaligned scratch staging)
 - [x] **M14 (`ccb2971`):** `pipeline_mutex` for parallel shader compilation, `KHR_maintenance2` + `KHR_multiview` (`KHR_create_renderpass2` deps), recycled cmdbuf upload arena (max 32 chunks) & `a5xx_draw_cache` state dirty-tracking
 - [x] **M15 (`c937225`):** Vulkan `1.1.363` core, `KHR_timeline_semaphore` (`vk_sync`), VK 1.1 properties/overrides & `auto_sysmem` heuristic fix (keep `depth_rw` passes in GMEM)
-- [x] **M16 (`798e9c6`):** Symmetric 16-bit packed UNORM formats (`R4G4B4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `R5G5B5A1`) fixing Azahar 3DS scaled `CmdBlitImage` on `VK_FORMAT_R4G4B4A4_UNORM_PACK16`
-- [x] **M17 (`7b7b49d`):** `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` (`A5XX_TEX_BUFFER` / `A5XX_TEX_CONST_2_BUFFER`), `VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, `CopyDescriptorSet` `dst->gen++`, and expanded `a5xx_pipe2tex` / `a5xx_pipe2vtx` formats (fixing Azahar PICA LUT bindings & unlocking *Digimon World Re-Digitize Decode* opening FMV)
+- [x] **M16 (`798e9c6`):** Symmetric 16-bit packed UNORM formats (`R4G4B4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `R5G5B5A1`) including scaled `CmdBlitImage` support
+- [x] **M17 (`7b7b49d`):** `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` (`A5XX_TEX_BUFFER` / `A5XX_TEX_CONST_2_BUFFER`), `VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, `CopyDescriptorSet` `dst->gen++`, and expanded `a5xx_pipe2tex` / `a5xx_pipe2vtx` format coverage
 - [x] **M18 (`00fa54f`):** Compressed texture formats (`ETC1`/`ETC2`/`ASTC_LDR`/`DXT1-5`/`RGTC1-2`/`BPTC`, block-aware buffer↔image & image↔image copies), `VK_EXT_index_type_uint8` (`INDEX4_SIZE_8_BIT`), `VK_EXT_custom_border_color`, and `VK_EXT_pipeline_creation_cache_control`
 - [x] **M19 (`5ecdd68`):** `VK_EXT_extended_dynamic_state` (all 12 core + `EXT` entrypoints: dynamic cull mode, front face, primitive topology, viewport/scissor with count, `CmdBindVertexBuffers2` dynamic stride & size bounds, depth test/write/compare op, stencil test/op, no-op depth bounds enable)
 - [x] **M20 (`fe997a0`):** Hardware LRZ (`Z16_UNORM` / `Z24_UNORM_S8_UINT`) in GMEM (matching `fd5_draw.c`/`fd5_zsa.c`/`fd5_blend.c`: GPU fast-clear, binning-pass LRZ write, tile-pass LRZ test, safe invalidation/disable on `discard`/blend/stencil/`ALWAYS`/dir switch/bypass; `TU_A5XX_NO_LRZ=1` override)
 - [x] **M21 (`905b0e6`):** `VK_KHR_depth_stencil_resolve` (`SAMPLE_ZERO` subpass resolve via `CmdCopyImage2` in `CmdNextSubpass2`/`CmdEndRenderPass2`) & `VK_EXT_tooling_info` (via `vk_common_GetPhysicalDeviceToolProperties`)
-- [x] **M22 (`8a76e76`):** Graphics-stage FS SSBO/storage image emission (`a5xx_emit_ssbo_and_images`, `HLSQ_FS_CNTL_SSBO_ENABLE`, `TPL1_FS_TEX_COUNT = ~0u` — fixing missing bindings on Azahar `img=1` draws), `DUAL_COLOR_IN_ENABLE` on `SP_BLEND_CNTL`/`RB_BLEND_CNTL`, 8/16-bit `PC_RESTART_INDEX`, independent front/back dynamic stencil masks/ref tracking, single-sample `gl_SampleMask` ignore, format-drop `mesa_loge` warnings, and `TU_A5XX_DIAG=1` draw diagnostic
-- [x] **M23 (`fc3ee64`):** Map `PIPE_FORMAT_A1B5G5R5_UNORM` & `PIPE_FORMAT_A1R5G5B5_UNORM` to `TFMT5_1_5_5_5_UNORM` (`0x0c`, verified on `FD506` with `ZYXW`/`XYZW` swizzles — fixing missing UI icons/avatars in Azahar *Digimon World Re-Digitize Decode*), add fast `BLIT2D` raw linear same-format `CmdCopyImage2` fallback (eliminating `unsupported CmdCopyImage format` spam), guard `RB_2D_{SRC,DST}_SIZE_ARRAY_PITCH` `> 0x3fffc0` to `0`, and log format names + tile modes on unsupported `CmdCopyImage2`
-- [x] **M24 (`8c79079`):** Map `PIPE_FORMAT_A1B5G5R5_UNORM` & `PIPE_FORMAT_A1R5G5B5_UNORM` to `RB5_R5G5B5A1_UNORM` (`0x0a`) with `COLOR_SWAP = XYZW` / `ZYXW`, pack clear color in canonical `R5G5B5A1` `WZYX` order, and keep both formats linear (`tu_a5xx_hw_can_tile_format`) to match `TFMT5_1_5_5_5_UNORM` (`0x0c`) — fixing dropped clears/draws on `64x248` `R5G5B5A1` render targets and making DIGITTER message boxes render cleanly in Azahar *Digimon World Re-Digitize Decode*
+- [x] **M22 (`8a76e76`):** Graphics-stage FS SSBO/storage image emission (`a5xx_emit_ssbo_and_images`, `HLSQ_FS_CNTL_SSBO_ENABLE`, `TPL1_FS_TEX_COUNT = ~0u`), `DUAL_COLOR_IN_ENABLE` on `SP_BLEND_CNTL`/`RB_BLEND_CNTL`, 8/16-bit `PC_RESTART_INDEX`, independent front/back dynamic stencil masks/ref tracking, single-sample `gl_SampleMask` ignore, format-drop `mesa_loge` warnings, and `TU_A5XX_DIAG=1` draw diagnostic
+- [x] **M23 (`fc3ee64`):** Map `PIPE_FORMAT_A1B5G5R5_UNORM` & `PIPE_FORMAT_A1R5G5B5_UNORM` to `TFMT5_1_5_5_5_UNORM` (`0x0c`, verified on `FD506` with `ZYXW`/`XYZW` swizzles), add fast `BLIT2D` raw linear same-format `CmdCopyImage2` fallback, guard `RB_2D_{SRC,DST}_SIZE_ARRAY_PITCH` `> 0x3fffc0` to `0`, and log format names + tile modes on unsupported `CmdCopyImage2`
+- [x] **M24 (`8c79079`):** Map `PIPE_FORMAT_A1B5G5R5_UNORM` & `PIPE_FORMAT_A1R5G5B5_UNORM` to `RB5_R5G5B5A1_UNORM` (`0x0a`) with `COLOR_SWAP = XYZW` / `ZYXW`, pack clear color in canonical `R5G5B5A1` `WZYX` order, and keep both formats linear (`tu_a5xx_hw_can_tile_format`) to match `TFMT5_1_5_5_5_UNORM` (`0x0c`)
 
 ---
 
@@ -90,7 +90,7 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
   - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1` *(multi-mode run prior to `ARRAY_PITCH > 0x3fffc0` guard; `DEFAULT` re-verified post-guard)*
   - `test_gmem`: **7/7 PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1`
   - `test_m12`: **PASS** across `DEFAULT` *(earlier runs verified `FORCE_GMEM=1` & `NO_GMEM=1`)* (`KHR` exts, `RenderPass2`, negative viewport height)
-  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* enables `VK_KHR_swapchain`, `VK_KHR_image_format_list`, `VK_KHR_create_renderpass2`, `VK_KHR_depth_stencil_resolve`, `VK_EXT_tooling_info`, `VK_EXT_extended_dynamic_state`, `VK_EXT_custom_border_color`, `VK_EXT_index_type_uint8`, `VK_EXT_pipeline_creation_cache_control` — **9 extensions**; UI icons/avatars, battle damage numbers, and DIGITTER message boxes all render cleanly from save game `d00.bin` at `~39% / 95%`, `12 FPS`, `43.85 ms` vs `llvmpipe` `20% / 95%`, `6 FPS`, `81.14 ms`, zero `tu-a5xx: unsupported` warnings, zero `TU: error:`)
+  - Smoke tests: `vkcube --validate` and `vkmark --winsys headless` (zero GPU/IOMMU faults)
 - **Headless 1080p benchmarks** *(use `--winsys headless`; Xorg present overhead caps XCB `vkmark`)*:
   - `1080p 24L back-to-front heavy FS (D24S8)`: **`0.51 FPS` (`1978.11 ms`)** (`NO_LRZ=1`) → **`9.06 FPS` (`110.34 ms`)** (`LRZ ON`, **17.9× speedup**)
   - `1080p 16L blend+D32_SFLOAT`: **32.47 FPS (30.795 ms/frame)** *(M24 run)*
@@ -114,7 +114,7 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 ## Known Limitations & Next Steps
 
 - **Hardware-unsupported extensions on `a5xx`:** `VK_EXT_shader_stencil_export` (no `STENCIL_REGID` in `a5xx.xml` `SP_FS_OUTPUT_CNTL` / `RB_FS_OUTPUT_CNTL`), `VK_EXT_fragment_shader_interlock`, `VK_KHR_fragment_shader_barycentric`.
-- **Planned:** Deeper Azahar 3DS gameplay verification, and additional Vulkan 1.1+ / `VK_EXT` extensions.
+- **Planned:** Broader Vulkan workload testing, and additional Vulkan 1.1+ / `VK_EXT` extensions.
 
 ---
 
