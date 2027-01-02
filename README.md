@@ -19,7 +19,7 @@ Experimental **Vulkan (Turnip `a5xx` bring-up)** and **tuned Freedreno (`a5xx`)*
 ## Branches
 
 - **`main`** (`76ccaf1`): Mesa 26.3.2 base with tuned Gallium `fd5` fixes (`TILE5_3` swap/linear demotion, LRZ hardening, GMEM alignment, DRM modifier handling).
-- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M22** on top of `main`).
+- **`a5xx-vulkan-wip`**: Experimental Turnip `a5xx` Vulkan driver (`turnip-a5xx`, milestones **M1–M23** on top of `main`).
 
 ---
 
@@ -65,13 +65,17 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 - [x] **M20 (`fe997a0`):** Hardware LRZ (`Z16_UNORM` / `Z24_UNORM_S8_UINT`) in GMEM (matching `fd5_draw.c`/`fd5_zsa.c`/`fd5_blend.c`: GPU fast-clear, binning-pass LRZ write, tile-pass LRZ test, safe invalidation/disable on `discard`/blend/stencil/`ALWAYS`/dir switch/bypass; `TU_A5XX_NO_LRZ=1` override)
 - [x] **M21 (`905b0e6`):** `VK_KHR_depth_stencil_resolve` (`SAMPLE_ZERO` subpass resolve via `CmdCopyImage2` in `CmdNextSubpass2`/`CmdEndRenderPass2`) & `VK_EXT_tooling_info` (via `vk_common_GetPhysicalDeviceToolProperties`)
 - [x] **M22 (`8a76e76`):** Graphics-stage FS SSBO/storage image emission (`a5xx_emit_ssbo_and_images`, `HLSQ_FS_CNTL_SSBO_ENABLE`, `TPL1_FS_TEX_COUNT = ~0u` — fixing missing bindings on Azahar `img=1` draws), `DUAL_COLOR_IN_ENABLE` on `SP_BLEND_CNTL`/`RB_BLEND_CNTL`, 8/16-bit `PC_RESTART_INDEX`, independent front/back dynamic stencil masks/ref tracking, single-sample `gl_SampleMask` ignore, format-drop `mesa_loge` warnings, and `TU_A5XX_DIAG=1` draw diagnostic
+- [x] **M23 (`fc3ee64`):** Map `PIPE_FORMAT_A1B5G5R5_UNORM` & `PIPE_FORMAT_A1R5G5B5_UNORM` to `TFMT5_1_5_5_5_UNORM` (`0x0c`, verified on `FD506` with `ZYXW`/`XYZW` swizzles — fixing missing UI icons/avatars in Azahar *Digimon World Re-Digitize Decode*), add fast `BLIT2D` raw linear same-format `CmdCopyImage2` fallback (eliminating `unsupported CmdCopyImage format` spam), guard `RB_2D_{SRC,DST}_SIZE_ARRAY_PITCH` `> 0x3fffc0` to `0`, and log format names + tile modes on unsupported `CmdCopyImage2`
 
 ---
 
-## Verified Test Results (`FD506`, M22)
+## Verified Test Results (`FD506`, M23)
 
 - **Driver identity:** `driverName = turnip-a5xx`, `apiVersion = 1.1.363`, `driverVersion = 26.3.2`
-- **Correctness suites (zero `dmesg` GPU/IOMMU faults):**
+- **Correctness suites (zero new `dmesg` GPU/IOMMU faults):**
+  - `test_m23_copy`: **3/3 PASS** (`A1R5G5B5_PACK16`, `R5G5B5A1_PACK16`, `B5G5R5A1_PACK16` `CmdCopyImage` `56x8` `(0,248)->(8,0)`, `bad=0/16384`)
+  - `test_1555`: **3/3 PASS** (`R5G5B5A1_PACK16`, `B5G5R5A1_PACK16`, `A1R5G5B5_PACK16` pixel-exact `TL/TR/BL/BR`)
+  - `test_blit2d_4m`: **PASS** (`1024x1024x4` linear round-trip `bad=0/1048576` with `> 0x3fffc0` guarded to `0`)
   - `test_m22`: **9/9 PASS** × 3 modes (`DEFAULT GMEM`, `FORCE_GMEM=1`, `NO_GMEM=1`: `dual_src_blend`, `UINT16`/`UINT8` `primitiveRestart`, single-face dynamic stencil preserving back face)
   - `test_m22_img`: **3/3 PASS** (graphics FS `imageLoad`, `imageStore`, `SSBO` write)
   - `test_m21`: **3/3 PASS** (`DEFAULT` & `NO_GMEM`: `VK_EXT_tooling_info`, `depth_stencil_resolve` props, `D24S8` `SAMPLE_ZERO` resolve `raw=0x5a400000`, `z=0.2500`, `s=0x5a`)
@@ -80,13 +84,13 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
   - `test_m18`: **6/6 PASS** in GMEM & `NO_GMEM` (`VK_PIPELINE_COMPILE_REQUIRED`, `BC1_RGBA`, `ETC2_RGBA8`, `ASTC_4x4` copy round-trip + sampling, `VK_EXT_custom_border_color`, `VK_EXT_index_type_uint8`)
   - `test_m17`: **PASS** (`RGBA8` + `RG8` `uniform samplerBuffer` `texelFetch` exact match `(255,128,16,255)` in GMEM & `NO_GMEM`)
   - `test_m16`: **16/16 PASS** (`R4G4B4A4`, `B4G4R4A4`, `A4R4G4B4`, `A4B4G4R4`, `R5G6B5`, `B5G6R5`, `A1R5G5B5`, `A1B5G5R5` × `LINEAR`/`TILE5_3`, GMEM & `NO_GMEM`: copy round-trip, scaled blit, `vkCmdClearColorImage`, RP `LOAD_OP_CLEAR`)
-  - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1`
+  - `test_tile5`: **8/8 PASS** across `DEFAULT (TILE5_3)`, `TU_A5XX_FORCE_GMEM=1`, `TU_A5XX_NO_GMEM=1`, and `TU_A5XX_NO_TILE5=1` *(multi-mode run prior to `ARRAY_PITCH > 0x3fffc0` guard; `DEFAULT` re-verified post-guard)*
   - `test_gmem`: **7/7 PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1`
-  - `test_m12`: **PASS** across `DEFAULT`, `FORCE_GMEM=1`, and `NO_GMEM=1` (`KHR` exts, `RenderPass2`, negative viewport height)
-  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* enables `VK_KHR_swapchain`, `VK_KHR_image_format_list`, `VK_KHR_create_renderpass2`, `VK_KHR_depth_stencil_resolve`, `VK_EXT_tooling_info`, `VK_EXT_extended_dynamic_state`, `VK_EXT_custom_border_color`, `VK_EXT_index_type_uint8`, `VK_EXT_pipeline_creation_cache_control` — **9 extensions**; splash renders cleanly at `94%–95%` speed / `28 FPS` (`17.63 ms`), zero `tu-a5xx: unsupported` warnings, zero `TU: error:`)
+  - `test_m12`: **PASS** across `DEFAULT` *(earlier runs verified `FORCE_GMEM=1` & `NO_GMEM=1`)* (`KHR` exts, `RenderPass2`, negative viewport height)
+  - Real apps: `vkcube --validate`, RetroArch XMB (`RGB565` swapchain), PPSSPP `v2.0.2` (`rROOTAGE` validation-clean, `Cave Story` `35 FPS` default / `50 FPS` `NO_GMEM=1`), and Azahar 3DS Flatpak `2127.1.1` (*Digimon World Re-Digitize Decode* enables `VK_KHR_swapchain`, `VK_KHR_image_format_list`, `VK_KHR_create_renderpass2`, `VK_KHR_depth_stencil_resolve`, `VK_EXT_tooling_info`, `VK_EXT_extended_dynamic_state`, `VK_EXT_custom_border_color`, `VK_EXT_index_type_uint8`, `VK_EXT_pipeline_creation_cache_control` — **9 extensions**; all UI icons/avatars render cleanly, zero `tu-a5xx: unsupported` warnings, zero `TU: error:`, and savestate frame matches upstream Mesa `llvmpipe 26.2.8` with `max=2/255` diff across top screen, bottom screen, and DIGITTER boxes)
 - **Headless 1080p benchmarks** *(use `--winsys headless`; Xorg present overhead caps XCB `vkmark`)*:
   - `1080p 24L back-to-front heavy FS (D24S8)`: **`0.51 FPS` (`1978.11 ms`)** (`NO_LRZ=1`) → **`9.06 FPS` (`110.34 ms`)** (`LRZ ON`, **17.9× speedup**)
-  - `1080p 16L blend+D32_SFLOAT`: **30.38 FPS (32.918 ms/frame)** *(M22 run)*
+  - `1080p 16L blend+D32_SFLOAT`: **32.44 FPS (30.826 ms/frame)** *(M23 run)*
   - `vkmark --winsys headless -s 1920x1080`: Score **482** (`vertex` 523/528, `texture` 544/541, `shading` 500/499/498/501, `effect2d` 237/75, `desktop` 424, `cube` 710, `clear` 686)
 
 ---
@@ -107,7 +111,7 @@ Even though Adreno 506 supports Vulkan 1.0 in Qualcomm's proprietary Android dri
 ## Known Limitations & Next Steps
 
 - **Hardware-unsupported extensions on `a5xx`:** `VK_EXT_shader_stencil_export` (no `STENCIL_REGID` in `a5xx.xml` `SP_FS_OUTPUT_CNTL` / `RB_FS_OUTPUT_CNTL`), `VK_EXT_fragment_shader_interlock`, `VK_KHR_fragment_shader_barycentric`.
-- **Unmapped linear `1_5_5_5` formats:** `PIPE_FORMAT_A1R5G5B5_UNORM` / `PIPE_FORMAT_A1B5G5R5_UNORM` (no `TFMT5_1_5_5_5_UNORM` entry in `a5xx.xml`).
+- **Azahar *Digimon World Re-Digitize Decode* DIGITTER text box corruption:** Confirmed identical (`max=2/255`) on upstream Mesa `llvmpipe 26.2.8` (guest RAM already holds `GMIO`/`ERF_`/`CLA_` headers in `64x256` `RGBA5551` allocations — emulator/game/savestate-side, not `turnip-a5xx`).
 - **Planned:** Deeper Azahar 3DS gameplay verification, and additional Vulkan 1.1+ / `VK_EXT` extensions.
 
 ---
