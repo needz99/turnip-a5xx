@@ -16,6 +16,7 @@
 #include "fd5_hw.h"
 #include "freedreno_pm4.h"
 #include "util/half_float.h"
+#include "util/log.h"
 #include "util/u_math.h"
 #include "util/u_pack_color.h"
 
@@ -1854,16 +1855,19 @@ tu_a5xx_hw_emit_program_ex(uint32_t *out,
       nr = 2;
       dual = true;
    }
+   /* gl_SampleMask is a multisample-only op; ignore it on single-sample (matches fd5_emit.c). */
+   const uint32_t smask_regid = A5XX_REGID_EMPTY;
+   const bool writes_smask = false;
    emit_reg(&b, REG_A5XX_RB_FS_OUTPUT_CNTL,
             A5XX_RB_FS_OUTPUT_CNTL_MRT(nr) |
             COND(dual, A5XX_RB_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
             COND(!binning && fs->writes_pos, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_Z) |
-            COND(!binning && fs->writes_smask, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK));
+            COND(!binning && writes_smask, A5XX_RB_FS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK));
    emit_reg(&b, REG_A5XX_SP_FS_OUTPUT_CNTL,
             A5XX_SP_FS_OUTPUT_CNTL_MRT(nr) |
             COND(dual, A5XX_SP_FS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE) |
             A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(binning ? A5XX_REGID_EMPTY : fs->posz_regid) |
-            A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(binning ? A5XX_REGID_EMPTY : fs->smask_regid));
+            A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(smask_regid));
 
    const bool fragz = !binning && (fs->no_earlyz || fs->has_kill || fs->writes_pos);
    emit_reg(&b, REG_A5XX_RB_DEPTH_PLANE_CNTL,
@@ -1897,8 +1901,19 @@ tu_a5xx_hw_emit_vtx_bufs(uint32_t *out,
    for (uint32_t i = 0; i < count; i++) {
       const struct tu_a5xx_hw_vtx_attr *a = &attrs[i];
       const enum a5xx_vtx_fmt fmt = a5xx_pipe2vtx(a->format);
-      if (fmt == VFMT5_NONE)
+      if (fmt == VFMT5_NONE) {
+         static enum pipe_format warned_vtx[16];
+         static uint32_t warned_vtx_cnt = 0;
+         bool seen = false;
+         for (uint32_t w = 0; w < warned_vtx_cnt; w++) {
+            if (warned_vtx[w] == a->format) { seen = true; break; }
+         }
+         if (!seen && warned_vtx_cnt < 16) {
+            warned_vtx[warned_vtx_cnt++] = a->format;
+            mesa_loge("tu-a5xx: unsupported vertex format %s", util_format_name(a->format));
+         }
          continue;
+      }
       const bool is_int = util_format_is_pure_integer(a->format);
 
       emit_pkt4(&b, REG_A5XX_VFD_FETCH(emitted), 4);
@@ -1980,6 +1995,12 @@ tu_a5xx_hw_emit_rast(uint32_t *out,
    return (uint32_t)(b.cur - b.start);
 }
 
+static bool
+a5xx_factor_is_dual(uint32_t f)
+{
+   return f >= 15 && f <= 18; /* VK_BLEND_FACTOR_{SRC1,ONE_MINUS_SRC1}_{COLOR,ALPHA} */
+}
+
 uint32_t
 tu_a5xx_hw_emit_blend(uint32_t *out,
                       const struct tu_a5xx_hw_blend *bl,
@@ -1989,6 +2010,12 @@ tu_a5xx_hw_emit_blend(uint32_t *out,
    const enum a3xx_rop_code rop =
       bl->logic_op_enable ? vk_logic_op_to_a5xx(bl->logic_op) : ROP_COPY;
    uint32_t mrt_blend = 0;
+   const bool dual_src_blend =
+      bl->rt_count > 0 && bl->rt[0].blend_enable &&
+      (a5xx_factor_is_dual(bl->rt[0].rgb_src) ||
+       a5xx_factor_is_dual(bl->rt[0].rgb_dst) ||
+       a5xx_factor_is_dual(bl->rt[0].alpha_src) ||
+       a5xx_factor_is_dual(bl->rt[0].alpha_dst));
 
    for (uint32_t i = 0; i < 8; i++) {
       const struct tu_a5xx_hw_rt_blend *rt =
@@ -2026,9 +2053,11 @@ tu_a5xx_hw_emit_blend(uint32_t *out,
    emit_reg(&b, REG_A5XX_SP_BLEND_CNTL,
             A5XX_SP_BLEND_CNTL_ENABLE_BLEND(mrt_blend) |
             A5XX_SP_BLEND_CNTL_UNK8 |
+            COND(dual_src_blend, A5XX_SP_BLEND_CNTL_DUAL_COLOR_IN_ENABLE) |
             COND(bl->alpha_to_coverage, A5XX_SP_BLEND_CNTL_ALPHA_TO_COVERAGE));
    emit_reg(&b, REG_A5XX_RB_BLEND_CNTL,
             A5XX_RB_BLEND_CNTL_ENABLE_BLEND(mrt_blend) |
+            COND(dual_src_blend, A5XX_RB_BLEND_CNTL_DUAL_COLOR_IN_ENABLE) |
             COND(bl->alpha_to_coverage, A5XX_RB_BLEND_CNTL_ALPHA_TO_COVERAGE) |
             COND(bl->alpha_to_one, A5XX_RB_BLEND_CNTL_ALPHA_TO_ONE) |
             A5XX_RB_BLEND_CNTL_INDEPENDENT_BLEND |
@@ -2308,8 +2337,19 @@ tu_a5xx_hw_pack_tex_view(struct tu_a5xx_hw_tex_view *out,
 {
    memset(out, 0, sizeof(*out));
    const enum a5xx_tex_fmt fmt = a5xx_pipe2tex(pfmt);
-   if (fmt == TFMT5_NONE)
+   if (fmt == TFMT5_NONE) {
+      static enum pipe_format warned_tex[16];
+      static uint32_t warned_tex_cnt = 0;
+      bool seen = false;
+      for (uint32_t w = 0; w < warned_tex_cnt; w++) {
+         if (warned_tex[w] == pfmt) { seen = true; break; }
+      }
+      if (!seen && warned_tex_cnt < 16) {
+         warned_tex[warned_tex_cnt++] = pfmt;
+         mesa_loge("tu-a5xx: unsupported texture format %s", util_format_name(pfmt));
+      }
       return false;
+   }
 
    const struct util_format_description *desc = util_format_description(pfmt);
    unsigned char rswiz[4];

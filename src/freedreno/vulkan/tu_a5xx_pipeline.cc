@@ -325,7 +325,7 @@ struct tu_a5xx_cmd_state {
       uint32_t func;
    } stencil_op[2];
    bool has_viewport, has_scissor, has_line_width, has_depth_bias;
-   bool has_blend_color, has_stencil_cmp, has_stencil_wr, has_stencil_ref;
+   bool has_blend_color, has_stencil_cmp[2], has_stencil_wr[2], has_stencil_ref[2];
    bool has_cull_mode, has_front_face, has_topology;
    bool has_depth_test, has_depth_write, has_depth_cmp;
    bool has_stencil_test, has_stencil_op[2];
@@ -1173,7 +1173,8 @@ fill_hw_prog(struct tu_a5xx_pipeline *p)
    hp->fs.branchstack = ir3_shader_branchstack_hw(fs);
    hp->fs.double_threadsize = fs->info.double_threadsize;
    hp->fs.need_pixlod = fs->need_pixlod;
-   hp->fs.has_ssbo = fs->has_ssbo;
+   hp->fs.has_ssbo = fs->has_ssbo || p->layout_copy.total_ssbos > 0 ||
+                     p->layout_copy.total_imgs > 0;
    hp->fs.total_in_gt0 = fs->total_in > 0;
    hp->fs.writes_pos = fs->writes_pos;
    hp->fs.writes_smask = fs->writes_smask;
@@ -2045,6 +2046,12 @@ tu_a5xx_rp_end(struct tu_cmd_buffer *cmd)
 }
 
 static void
+a5xx_emit_ssbo_and_images(struct tu_cmd_buffer *cmd,
+                          const struct tu_a5xx_pipeline *p,
+                          const struct tu_a5xx_cmd_state *cst,
+                          bool is_cs);
+
+static void
 a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
                       bool indexed,
                       uint32_t count,
@@ -2215,17 +2222,17 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
          zsa.back.func = cst->stencil_op[1].func;
       }
    }
-   if ((p->dynamic_mask & A5XX_DYN_STENCIL_COMPARE_MASK) && cst->has_stencil_cmp) {
-      zsa.front.compare_mask = cst->stencil_cmp_mask[0];
-      zsa.back.compare_mask = cst->stencil_cmp_mask[1];
+   if (p->dynamic_mask & A5XX_DYN_STENCIL_COMPARE_MASK) {
+      if (cst->has_stencil_cmp[0]) zsa.front.compare_mask = cst->stencil_cmp_mask[0];
+      if (cst->has_stencil_cmp[1]) zsa.back.compare_mask = cst->stencil_cmp_mask[1];
    }
-   if ((p->dynamic_mask & A5XX_DYN_STENCIL_WRITE_MASK) && cst->has_stencil_wr) {
-      zsa.front.write_mask = cst->stencil_wr_mask[0];
-      zsa.back.write_mask = cst->stencil_wr_mask[1];
+   if (p->dynamic_mask & A5XX_DYN_STENCIL_WRITE_MASK) {
+      if (cst->has_stencil_wr[0]) zsa.front.write_mask = cst->stencil_wr_mask[0];
+      if (cst->has_stencil_wr[1]) zsa.back.write_mask = cst->stencil_wr_mask[1];
    }
-   if ((p->dynamic_mask & A5XX_DYN_STENCIL_REFERENCE) && cst->has_stencil_ref) {
-      zsa.front.ref = cst->stencil_ref[0];
-      zsa.back.ref = cst->stencil_ref[1];
+   if (p->dynamic_mask & A5XX_DYN_STENCIL_REFERENCE) {
+      if (cst->has_stencil_ref[0]) zsa.front.ref = cst->stencil_ref[0];
+      if (cst->has_stencil_ref[1]) zsa.back.ref = cst->stencil_ref[1];
    }
    const bool zsa_is_int = rt_fmts[0] != PIPE_FORMAT_NONE &&
                            util_format_is_pure_integer(rt_fmts[0]);
@@ -2466,7 +2473,11 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
             }
          }
          tu_cs_reserve(cs, 8);
-         cs->cur += tu_a5xx_hw_emit_tex_counts(cs->cur, num_tex, num_tex);
+         cs->cur += tu_a5xx_hw_emit_tex_counts(
+            cs->cur, num_tex,
+            p->layout_copy.total_imgs > 0 ? ~0u : num_tex);
+         if (!gmem_mode && (p->layout_copy.total_ssbos > 0 || p->layout_copy.total_imgs > 0))
+            a5xx_emit_ssbo_and_images(cmd, p, cst, false);
       }
       if (bin_tex_chg) {
          if (num_tex > 0 || num_samp > 0) {
@@ -2518,6 +2529,68 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
    /* 8. Draw packet */
    const uint32_t topo = ((p->dynamic_mask & A5XX_DYN_PRIMITIVE_TOPOLOGY) && cst->has_topology)
       ? cst->topology : p->topology;
+   const uint32_t restart_index = prim_restart
+      ? (cst->ib_size == 1 ? 0xffu : (cst->ib_size == 2 ? 0xffffu : 0xffffffffu))
+      : 0xffffffffu;
+
+   static int diag_mode = -1;
+   if (diag_mode < 0)
+      diag_mode = a5xx_env_flag("TU_A5XX_DIAG");
+   if (diag_mode) {
+      static uint64_t seen_hashes[128];
+      static uint32_t seen_count = 0;
+      const struct tu_a5xx_hw_rt_blend *rt0 = p->blend.rt_count ? &p->blend.rt[0] : NULL;
+      uint64_t h = 14695981039346656037ull;
+      auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+      mix(gmem_mode);
+      mix(rt_fmts[0]);
+      mix(subpass->color_count);
+      mix(subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED);
+      mix(topo);
+      mix(indexed);
+      mix(cst->ib_size);
+      mix(prim_restart);
+      mix(p->hw_prog.fs.dual_src_blend);
+      mix(rt0 ? rt0->blend_enable : 0);
+      mix(rt0 ? rt0->rgb_src : 0);
+      mix(rt0 ? rt0->rgb_dst : 0);
+      mix(rt0 ? rt0->alpha_src : 0);
+      mix(rt0 ? rt0->alpha_dst : 0);
+      mix(p->blend.logic_op_enable);
+      mix(p->blend.logic_op);
+      mix(zsa.depth_test);
+      mix(zsa.depth_write);
+      mix(zsa.depth_func);
+      mix(zsa.stencil_test);
+      mix(p->dynamic_mask);
+      mix(p->layout_copy.total_tex);
+      mix(p->layout_copy.total_ubos);
+      mix(p->layout_copy.total_ssbos);
+      mix(p->layout_copy.total_imgs);
+      mix(hw_attr_count);
+      bool found = false;
+      for (uint32_t i = 0; i < seen_count; i++) {
+         if (seen_hashes[i] == h) { found = true; break; }
+      }
+      if (!found && seen_count < 128) {
+         seen_hashes[seen_count++] = h;
+         mesa_logi("tu-a5xx-diag[%u]: gmem=%d rt0=%s nr=%u topo=%u idx=%d ib=%u pr=%d "
+                   "dual=%d bl=%d(%u,%u/%u,%u) lop=%d:%u z=%d/%d/%u st=%d "
+                   "dyn=0x%x tex=%u ubo=%u ssbo=%u img=%u vtx=%u",
+                   seen_count - 1, gmem_mode, util_format_name(rt_fmts[0]),
+                   subpass->color_count, topo, indexed, cst->ib_size, prim_restart,
+                   p->hw_prog.fs.dual_src_blend,
+                   rt0 ? rt0->blend_enable : 0,
+                   rt0 ? rt0->rgb_src : 0, rt0 ? rt0->rgb_dst : 0,
+                   rt0 ? rt0->alpha_src : 0, rt0 ? rt0->alpha_dst : 0,
+                   p->blend.logic_op_enable, p->blend.logic_op,
+                   zsa.depth_test, zsa.depth_write, zsa.depth_func, zsa.stencil_test,
+                   p->dynamic_mask, p->layout_copy.total_tex,
+                   p->layout_copy.total_ubos, p->layout_copy.total_ssbos,
+                   p->layout_copy.total_imgs, hw_attr_count);
+      }
+   }
+
    uint64_t idx_iova = 0;
    uint32_t max_indices = 0;
    if (indexed && cst->ib) {
@@ -2540,7 +2613,7 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
       cs->cur += tu_a5xx_hw_emit_draw_ex(cs->cur, topo, indexed, cst->ib_size,
                                          idx_iova, max_indices, count, instance_count,
                                          indexed ? vertex_offset : (int32_t)first_vertex_or_index,
-                                         first_instance, 0xffffffff,
+                                         first_instance, restart_index,
                                          false, cst->rp_use_binning, &vis_dw);
       if (cst->rp_use_binning && vis_dw)
          a5xx_rp_record_vis_dword(cst, vis_dw);
@@ -2549,7 +2622,7 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
          bcs->cur += tu_a5xx_hw_emit_draw_ex(bcs->cur, topo, indexed, cst->ib_size,
                                              idx_iova, max_indices, count, instance_count,
                                              indexed ? vertex_offset : (int32_t)first_vertex_or_index,
-                                             first_instance, 0xffffffff,
+                                             first_instance, restart_index,
                                              false, false, NULL);
       }
    } else {
@@ -2557,7 +2630,7 @@ a5xx_emit_draw_common(struct tu_cmd_buffer *cmd,
       cs->cur += tu_a5xx_hw_emit_draw(cs->cur, topo, indexed, cst->ib_size,
                                       idx_iova, max_indices, count, instance_count,
                                       indexed ? vertex_offset : (int32_t)first_vertex_or_index,
-                                      first_instance, 0xffffffff);
+                                      first_instance, restart_index);
    }
 }
 
@@ -3559,9 +3632,14 @@ tu_a5xx_CmdSetStencilCompareMask(VkCommandBuffer _cmd, VkStencilFaceFlags face, 
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
    struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
-   if (face & VK_STENCIL_FACE_FRONT_BIT) st->stencil_cmp_mask[0] = mask;
-   if (face & VK_STENCIL_FACE_BACK_BIT)  st->stencil_cmp_mask[1] = mask;
-   st->has_stencil_cmp = true;
+   if (face & VK_STENCIL_FACE_FRONT_BIT) {
+      st->stencil_cmp_mask[0] = mask;
+      st->has_stencil_cmp[0] = true;
+   }
+   if (face & VK_STENCIL_FACE_BACK_BIT) {
+      st->stencil_cmp_mask[1] = mask;
+      st->has_stencil_cmp[1] = true;
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3569,9 +3647,14 @@ tu_a5xx_CmdSetStencilWriteMask(VkCommandBuffer _cmd, VkStencilFaceFlags face, ui
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
    struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
-   if (face & VK_STENCIL_FACE_FRONT_BIT) st->stencil_wr_mask[0] = mask;
-   if (face & VK_STENCIL_FACE_BACK_BIT)  st->stencil_wr_mask[1] = mask;
-   st->has_stencil_wr = true;
+   if (face & VK_STENCIL_FACE_FRONT_BIT) {
+      st->stencil_wr_mask[0] = mask;
+      st->has_stencil_wr[0] = true;
+   }
+   if (face & VK_STENCIL_FACE_BACK_BIT) {
+      st->stencil_wr_mask[1] = mask;
+      st->has_stencil_wr[1] = true;
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3579,9 +3662,14 @@ tu_a5xx_CmdSetStencilReference(VkCommandBuffer _cmd, VkStencilFaceFlags face, ui
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, _cmd);
    struct tu_a5xx_cmd_state *st = a5xx_get_cmd_state(cmd, true);
-   if (face & VK_STENCIL_FACE_FRONT_BIT) st->stencil_ref[0] = ref;
-   if (face & VK_STENCIL_FACE_BACK_BIT)  st->stencil_ref[1] = ref;
-   st->has_stencil_ref = true;
+   if (face & VK_STENCIL_FACE_FRONT_BIT) {
+      st->stencil_ref[0] = ref;
+      st->has_stencil_ref[0] = true;
+   }
+   if (face & VK_STENCIL_FACE_BACK_BIT) {
+      st->stencil_ref[1] = ref;
+      st->has_stencil_ref[1] = true;
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
